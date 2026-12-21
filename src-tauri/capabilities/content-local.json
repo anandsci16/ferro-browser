@@ -1,0 +1,17 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "content-local",
+  "description": "Built-in pages shown inside tabs (new-tab page, document viewer). Read-only helpers plus opening favourites.",
+  "webviews": ["tab-*"],
+  "local": true,
+  "permissions": [
+    "allow-get-favorites",
+    "allow-get-top-sites",
+    "allow-suggest",
+    "allow-index-stats",
+    "allow-open-favorite",
+    "allow-navigate-input",
+    "allow-tab-meta",
+    "allow-content-shortcut"
+  ]
+}

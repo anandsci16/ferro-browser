@@ -1,2 +1,81 @@
-# ferro-browser
-Rust Browser
+# Ferro Browser
+
+A fast Windows browser written in **Rust + Tauri 2**, built for intranet work.
+
+| You asked for | How Ferro does it |
+|---|---|
+| Large & frequent intranet pages load super fast | Your ⚡ favourites and most-used intranet pages are **pre-loaded in hidden tabs** and refreshed in the background, so opening one just shows an already-rendered page. Links are **prefetched on hover** (and fully **pre-rendered** on trusted intranet hosts) via Chromium speculation rules. A 1 GB disk cache, QUIC and GPU rasterisation are on. |
+| Built-in complete page indexing, including links one layer down | Every page you open is indexed (full text, tantivy). Its links are then fetched **one level down**, inside the page so your cookies and Windows sign-in apply, and indexed too. Linked **PDF, Word, Excel and CSV** files are included. Search from the address bar, the new-tab page or **Ctrl+K**. Nothing leaves your PC. |
+| Quick shortcuts to favourite pages | Favourites bar, **Alt+1…Alt+9**, **keywords** typed in the address bar (e.g. `hr`), a speed dial on the new-tab page, and **Ctrl+D** to add the current page. Favourites can also be folders or programs. |
+| Auto-login pages | Saved logins are filled in (and optionally submitted) when the page loads. Passwords are stored in the **Windows Credential Manager**. Ferro offers to save a login when you sign in. Sites that use **Windows sign-in (NTLM/Kerberos)** log in silently once their hosts are listed under *Settings → Windows single sign-on hosts*. |
+| Built-in PDF, Word ("dic") and Excel viewer | PDFs use Edge's built-in viewer, and Ferro shows them inline even when the server forces a download. `.docx` and `.xlsx/.xlsm/.xlsb/.xls/.ods/.csv` are rendered by Rust (no Office needed). `.doc/.ppt/.pptx/.rtf` are converted to PDF if LibreOffice is installed. Each preview has **Open in desktop app** and **Show in folder** buttons. |
+| Open folders in Explorer & launch .exe from the browser | Type `\\server\share`, `C:\Tools` or `C:\Tools\app.exe` in the address bar. Click `file://` / `\\server` links on intranet pages, or add folders and programs as favourites (with arguments). Pages on **trusted hosts** open folders directly. Programs ask first unless you allow-list them or switch the policy. |
+
+## Get an .exe without installing anything (GitHub)
+
+Upload this folder to a GitHub repository, then open **Actions → Build Windows → Run workflow**. After roughly 10–15 minutes, download **Ferro-Browser-Windows** from the run page. It contains:
+* `ferro-browser.exe`: portable, double-click to run
+* `…_setup.exe`: installer
+
+## Build on your own PC (Windows 11)
+
+1. Open **Terminal (Admin)** and run:
+   ```powershell
+   winget install --id Microsoft.VisualStudio.BuildTools -e --override "--passive --wait --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended"
+   winget install --id Rustlang.Rustup -e
+   ```
+   Close the terminal, open a new one, then run `rustup default stable-msvc`.
+   WebView2 is already part of Windows 11.
+2. Install the Tauri CLI:
+   ```powershell
+   cargo install tauri-cli --version "^2" --locked
+   ```
+3. Run it, or build an installer:
+   ```powershell
+   cd ferro-browser\src-tauri
+   cargo tauri dev        # run in development
+   cargo tauri build      # installer in src-tauri\target\release\bundle\ (NSIS .exe and .msi)
+   ```
+
+There is no npm / Node step. The UI is plain HTML/JS in `ui/`.
+
+> This project was written without being compiled: the machine it was produced on could not download crates. Expect a few small compiler fixes on the first `cargo tauri dev`. Each error points to the exact line. The code targets Tauri ≥ 2.8, tantivy 0.22, calamine 0.26, quick-xml 0.36 and keyring 3.
+
+## First things to set (⚙ → Settings)
+
+* **Trusted intranet hosts**: e.g. `*.corp.local`, `intranet`, `10.20.*`. Pages on these hosts are pre-rendered on hover and can be pre-loaded. They can also open folders without a prompt.
+* **Windows single sign-on hosts**: same format. This gives silent NTLM/Kerberos login. Restart Ferro after changing it.
+* **Pages kept pre-loaded**: default 3. Each costs about 50–150 MB of RAM. Mark favourites with ⚡ to pin them.
+
+## Keyboard
+
+`Ctrl+T` new tab · `Ctrl+W` close · `Ctrl+Tab` next tab · `Ctrl+L` address bar · `Ctrl+K` search index (`Ctrl+E` inside pages) · `Ctrl+D` add favourite · `Alt+1…9` favourites · `Alt+Enter` open in new tab · `Ctrl+F` find · `F5` reload · `F12` dev tools.
+
+## How it's put together
+
+```
+ui/                      browser chrome (tabs, address bar, panels) + new-tab page
+src-tauri/
+  src/browser.rs         window, one WebView2 per tab, layout, pre-loaded ("warm") pages, address-bar parsing
+  src/content.rs         commands called from pages: indexing + one-level-down crawl, tab titles, shortcuts
+  src/indexer.rs         tantivy full-text index (exact + prefix search, highlighted snippets)
+  src/extract.rs         HTML / PDF text extraction
+  src/docx.rs            Word → HTML / text          src/sheets.rs   Excel/CSV → HTML grid / text
+  src/viewer.rs          rbdoc:// document viewer    src/downloads.rs  catches "download" responses for the viewer
+  src/launcher.rs        Explorer / program launching and the permission prompt
+  src/autologin.rs       credential store, autofill, "save this login?"
+  src/history.rs         SQLite history (suggestions, most-used pages) + crawl bookkeeping
+  scripts/content.js     injected into every tab     scripts/autofill.js  injected only on matching login pages
+  capabilities/*.json    what each webview may call
+```
+
+## Security model (worth reading before rollout)
+
+* Web pages can call only six commands: two that feed the index (the page and the pages it links to), report their title, forward shortcuts (including "open link in new tab", rate-limited), ask to open a file link, and offer a login to save. Rust checks each one against the tab's **real** URL. A page cannot index content for another site or read saved passwords.
+* A saved password is injected only when the tab's current origin matches exactly. The tab must be on **https**, or plain http on a host you marked as trusted. Auto-submit is rate-limited, so a wrong password can't cause a login loop.
+* Programs never run from a web page without a prompt unless you choose *Run without asking on trusted hosts* or allow-list that program's path.
+* The crawler skips links containing `logout`, `delete`, `remove`, `action=`, `/api/` and similar, because some intranet "links" perform actions. You can extend the list in Settings.
+
+## Data locations
+
+`%APPDATA%\dev.ferro.browser\` holds settings, favourites, login metadata and the session. `%LOCALAPPDATA%\dev.ferro.browser\` holds the search index, history, the WebView2 profile/cache and document previews.

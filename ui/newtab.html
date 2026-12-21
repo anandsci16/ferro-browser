@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>New tab</title>
+  <link rel="stylesheet" href="newtab.css">
+  <script src="newtab.js" defer></script>
+</head>
+<body>
+  <main>
+    <div class="brand"><span class="logo">⚡</span>Ferro</div>
+    <div class="search">
+      <input id="q" autofocus spellcheck="false" autocomplete="off"
+             placeholder="Search your pages, or type a URL, \\server\share, C:\folder or keyword">
+    </div>
+    <div id="results"></div>
+    <section id="fav-section">
+      <h3>Favourites <span class="hint">Alt+1 … Alt+9</span></h3>
+      <div id="speed" class="grid"></div>
+    </section>
+    <section id="top-section">
+      <h3>Most visited</h3>
+      <div id="top" class="list"></div>
+    </section>
+    <footer id="stats"></footer>
+  </main>
+</body>
+</html>

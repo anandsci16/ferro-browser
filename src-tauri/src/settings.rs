@@ -1,0 +1,188 @@
+//! Persistent configuration: settings, favourites, saved-login metadata, session.
+//! Small JSON files in the app config folder. Passwords are NOT stored here:
+//! they live in the OS credential store (see autologin.rs).
+
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use std::fs;
+use std::io;
+use std::path::Path;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum LaunchPolicy {
+    /// Always ask before a web page opens a program or an untrusted folder.
+    AlwaysAsk,
+    /// Pages on trusted intranet hosts may open folders and programs without a prompt.
+    TrustedNoPrompt,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Settings {
+    pub home_page: String,
+    pub search_engine: String,
+    pub restore_session: bool,
+
+    // Intranet & speed
+    pub trusted_hosts: Vec<String>,
+    pub integrated_auth_hosts: Vec<String>,
+    pub warm_tab_count: u32,
+    pub warm_refresh_minutes: u32,
+    pub prefetch_links: bool,
+    pub prerender_trusted: bool,
+    pub disk_cache_mb: u32,
+    pub gpu_flags: bool,
+
+    // Indexing
+    pub indexing_enabled: bool,
+    pub crawl_one_level: bool,
+    pub crawl_cross_origin: bool,
+    pub crawl_max_links: u32,
+    pub crawl_refresh_hours: u32,
+    pub crawl_skip_patterns: Vec<String>,
+    pub index_exclude_hosts: Vec<String>,
+    pub index_documents: bool,
+
+    // Documents & programs
+    pub doc_viewer_enabled: bool,
+    pub launch_policy: LaunchPolicy,
+    pub allowed_programs: Vec<String>,
+
+    // Logins
+    pub offer_save_logins: bool,
+    pub never_save_hosts: Vec<String>,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            home_page: String::new(),
+            search_engine: "https://duckduckgo.com/?q=%s".into(),
+            restore_session: true,
+            trusted_hosts: vec![
+                "localhost".into(),
+                "*.local".into(),
+                "*.corp".into(),
+                "*.intranet".into(),
+                "*.lan".into(),
+            ],
+            integrated_auth_hosts: vec![],
+            warm_tab_count: 3,
+            warm_refresh_minutes: 10,
+            prefetch_links: true,
+            prerender_trusted: true,
+            disk_cache_mb: 1024,
+            gpu_flags: true,
+            indexing_enabled: true,
+            crawl_one_level: true,
+            crawl_cross_origin: false,
+            crawl_max_links: 60,
+            crawl_refresh_hours: 12,
+            crawl_skip_patterns: vec![
+                "logout".into(),
+                "logoff".into(),
+                "log-off".into(),
+                "signout".into(),
+                "sign-out".into(),
+                "delete".into(),
+                "remove".into(),
+                "unsubscribe".into(),
+                "action=".into(),
+                "/api/".into(),
+            ],
+            index_exclude_hosts: vec![],
+            index_documents: true,
+            doc_viewer_enabled: true,
+            launch_policy: LaunchPolicy::AlwaysAsk,
+            allowed_programs: vec![],
+            offer_save_logins: true,
+            never_save_hosts: vec![],
+        }
+    }
+}
+
+impl Settings {
+    /// Settings that only take effect after a restart (they change the WebView2 environment).
+    pub fn restart_needed(&self, other: &Settings) -> bool {
+        self.disk_cache_mb != other.disk_cache_mb
+            || self.gpu_flags != other.gpu_flags
+            || self.integrated_auth_hosts != other.integrated_auth_hosts
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum FavKind {
+    Auto,
+    Url,
+    Folder,
+    Program,
+    File,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Favorite {
+    pub id: String,
+    pub name: String,
+    /// URL, folder path (C:\x or \\server\share) or program path.
+    pub target: String,
+    pub kind: FavKind,
+    /// Type this in the address bar to open the favourite.
+    pub keyword: String,
+    /// Command-line arguments (programs only).
+    pub args: String,
+    /// Keep this page pre-loaded in the background for instant opening.
+    pub warm: bool,
+}
+
+impl Default for Favorite {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            name: String::new(),
+            target: String::new(),
+            kind: FavKind::Auto,
+            keyword: String::new(),
+            args: String::new(),
+            warm: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default, rename_all = "camelCase")]
+pub struct SavedLogin {
+    pub id: String,
+    /// e.g. https://portal.corp.local/login  (origin must match exactly)
+    pub url_prefix: String,
+    pub username: String,
+    pub username_selector: String,
+    pub password_selector: String,
+    pub submit_selector: String,
+    pub auto_submit: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Session {
+    pub urls: Vec<String>,
+    pub active: usize,
+}
+
+pub fn load_json<T: DeserializeOwned + Default>(path: &Path) -> T {
+    fs::read(path)
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default()
+}
+
+pub fn save_json<T: Serialize>(path: &Path, value: &T) -> io::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let tmp = path.with_extension("json.tmp");
+    let bytes = serde_json::to_vec_pretty(value).map_err(io::Error::other)?;
+    fs::write(&tmp, bytes)?;
+    fs::rename(&tmp, path)
+}

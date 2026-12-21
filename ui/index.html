@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Ferro</title>
+  <link rel="stylesheet" href="style.css">
+  <script src="app.js" defer></script>
+</head>
+<body>
+  <div id="chrome">
+    <div id="tabstrip">
+      <div id="tabs" role="tablist"></div>
+      <button id="btn-newtab" class="icon" data-icon="plus" title="New tab (Ctrl+T)"></button>
+      <div class="drag-space"></div>
+    </div>
+
+    <div id="toolbar">
+      <button id="btn-back" class="icon" data-icon="back" title="Back (Alt+Left)"></button>
+      <button id="btn-fwd" class="icon" data-icon="fwd" title="Forward (Alt+Right)"></button>
+      <button id="btn-reload" class="icon" title="Reload (F5)"></button>
+      <button id="btn-home" class="icon" data-icon="home" title="Home"></button>
+      <div id="omnibox">
+        <span id="secure"></span>
+        <input id="address" spellcheck="false" autocomplete="off"
+               placeholder="Search your pages, or type a URL, intranet name, \\server\share, C:\folder or a favourite keyword">
+      </div>
+      <button id="btn-star" class="icon" data-icon="star" title="Add to favourites (Ctrl+D)"></button>
+      <button id="btn-search" class="icon" data-icon="search" title="Search indexed pages (Ctrl+K)"></button>
+      <button id="btn-menu" class="icon" data-icon="gear" title="Favourites, auto-login & settings"></button>
+    </div>
+
+    <div id="favbar">
+      <div id="favs"></div>
+      <div id="toast" hidden></div>
+    </div>
+  </div>
+
+  <div id="overlay" hidden>
+    <!-- address-bar suggestions -->
+    <section class="panel" data-panel="suggest" hidden>
+      <div id="suggest-list"></div>
+    </section>
+
+    <!-- full-text search of the local index -->
+    <section class="panel" data-panel="search" hidden>
+      <div class="panel-head">
+        <h1>Search your pages</h1>
+        <span id="index-count" class="muted"></span>
+        <button class="close" data-close title="Close (Esc)">×</button>
+      </div>
+      <input id="search-input" class="big-input" spellcheck="false" autocomplete="off"
+             placeholder="Words from any page you opened, or from the pages they link to">
+      <div id="search-results"></div>
+    </section>
+
+    <!-- favourites / auto-login / settings / help -->
+    <section class="panel" data-panel="settings" hidden>
+      <div class="panel-head">
+        <nav id="settings-nav">
+          <button data-tab="favorites">Favourites</button>
+          <button data-tab="logins">Auto-login</button>
+          <button data-tab="index">Index</button>
+          <button data-tab="settings">Settings</button>
+          <button data-tab="help">Shortcuts</button>
+        </nav>
+        <button class="close" data-close title="Close (Esc)">×</button>
+      </div>
+      <div id="settings-body"></div>
+    </section>
+
+    <!-- prompts: open folder / run program / save login -->
+    <section class="panel dialog" data-panel="dialog" hidden>
+      <div id="dialog-box"></div>
+    </section>
+  </div>
+</body>
+</html>

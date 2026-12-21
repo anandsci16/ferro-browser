@@ -1,0 +1,692 @@
+// Ferro browser chrome: tab strip, address bar, favourites bar and panels.
+'use strict';
+
+const invoke = window.__TAURI__.core.invoke;
+const listen = window.__TAURI__.event.listen;
+
+const S = {
+  tabs: [], active: null, favorites: [], settings: null, indexed: 0,
+  overlay: null, editing: false,
+  items: [], sel: -1, suggestSeq: 0, searchSeq: 0,
+  dialogs: [], dialog: null,
+  settingsTab: 'favorites', favDraft: [], logins: [], editingLogin: null,
+};
+
+const $ = (q, root = document) => root.querySelector(q);
+
+const PROPS = ['value', 'checked', 'disabled', 'hidden', 'title', 'type', 'placeholder', 'selected'];
+function h(tag, attrs, ...kids) {
+  const e = document.createElement(tag);
+  if (attrs) {
+    for (const [k, v] of Object.entries(attrs)) {
+      if (v === undefined || v === null || v === false) continue;
+      if (k === 'class') e.className = v;
+      else if (k === 'text') e.textContent = v;
+      else if (k === 'html') e.innerHTML = v; // only our SVG icons and Rust-escaped snippets
+      else if (k.startsWith('on')) e.addEventListener(k.slice(2), v);
+      else if (PROPS.includes(k)) e[k] = v;
+      else e.setAttribute(k, v === true ? '' : v);
+    }
+  }
+  for (const c of kids.flat(Infinity)) {
+    if (c === null || c === undefined || c === false) continue;
+    e.append(c instanceof Node ? c : document.createTextNode(String(c)));
+  }
+  return e;
+}
+
+const ICONS = {
+  back: '<path d="M15 18l-6-6 6-6"/>',
+  fwd: '<path d="M9 18l6-6-6-6"/>',
+  reload: '<path d="M20 12a8 8 0 1 1-2.34-5.66"/><path d="M20 4v5h-5"/>',
+  stop: '<path d="M6 6l12 12M18 6L6 18"/>',
+  home: '<path d="M3 11l9-8 9 8"/><path d="M5 10v10h5v-6h4v6h5V10"/>',
+  star: '<path d="M12 3l2.8 5.7 6.2.9-4.5 4.4 1.1 6.2L12 17.3 6.4 20.2l1.1-6.2L3 9.6l6.2-.9z"/>',
+  search: '<circle cx="11" cy="11" r="7"/><path d="M21 21l-4.3-4.3"/>',
+  gear: '<circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M4.2 4.2l2.1 2.1M17.7 17.7l2.1 2.1M2 12h3M19 12h3M4.2 19.8l2.1-2.1M17.7 6.3l2.1-2.1"/>',
+  plus: '<path d="M12 5v14M5 12h14"/>',
+  close: '<path d="M6 6l12 12M18 6L6 18"/>',
+  globe: '<circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18"/>',
+  folder: '<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>',
+  app: '<rect x="4" y="4" width="16" height="16" rx="3"/><path d="M8 9l3 3-3 3M13 15h3"/>',
+  file: '<path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5"/>',
+  lock: '<rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/>',
+  history: '<path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/><path d="M12 7v5l3 3"/>',
+  bolt: '<path d="M13 2L4 14h7l-1 8 9-12h-7z"/>',
+  link: '<path d="M10 14a5 5 0 0 0 7 0l3-3a5 5 0 0 0-7-7l-1 1"/><path d="M14 10a5 5 0 0 0-7 0l-3 3a5 5 0 0 0 7 7l1-1"/>',
+  arrow: '<path d="M5 12h14M13 6l6 6-6 6"/>',
+};
+function icon(name) {
+  return h('span', {
+    class: 'ic',
+    html: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">${ICONS[name] || ICONS.globe}</svg>`,
+  });
+}
+
+// ------------------------------------------------------------------ helpers
+
+const isInternal = (u) => !u || /^https?:\/\/tauri\.localhost\//.test(u) || u.startsWith('tauri://');
+const isDoc = (u) => /rbdoc/.test(u || '');
+const shownUrl = (u) => (!u || isInternal(u) || isDoc(u)) ? '' : u;
+const activeTab = () => S.tabs.find((t) => t.id === S.active);
+const kindIcon = (k) => (k === 'folder' ? 'folder' : k === 'program' ? 'app' : k === 'file' ? 'file' : 'globe');
+
+function tabTitle(t) {
+  if (t.title && t.title !== 'Loading…') return t.title;
+  if (isDoc(t.url)) return 'Document';
+  return shownUrl(t.url) || (t.loading && t.url ? 'Loading…' : 'New tab');
+}
+
+let toastTimer = null;
+function toast(msg, path) {
+  const t = $('#toast');
+  t.replaceChildren(
+    h('span', { text: msg, title: msg }),
+    path ? h('button', { text: 'Open', onclick: () => invoke('open_path', { path }).catch((e) => toast(String(e))) }) : null,
+    path ? h('button', { text: 'Show in folder', onclick: () => invoke('reveal_path', { path }) }) : null,
+  );
+  t.hidden = false;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { t.hidden = true; }, path ? 10000 : 5000);
+}
+const fail = (e) => toast(String(e));
+
+// ------------------------------------------------------------------ tabs & toolbar
+
+function renderTabs() {
+  $('#tabs').replaceChildren(...S.tabs.map((t) => {
+    const fav = t.loading
+      ? h('span', { class: 'spinner' })
+      : t.favicon
+        ? h('img', { class: 'favicon', src: t.favicon, alt: '', onerror: (e) => e.target.replaceWith(icon('globe')) })
+        : icon(isDoc(t.url) ? 'file' : isInternal(t.url) ? 'bolt' : 'globe');
+    return h('div', {
+      class: 'tab' + (t.id === S.active ? ' active' : ''),
+      role: 'tab',
+      title: tabTitle(t) + (shownUrl(t.url) ? '\n' + t.url : ''),
+      onmousedown: (e) => { if (e.button === 1) { e.preventDefault(); invoke('close_tab', { id: t.id }); } },
+      onclick: () => { closeOverlay(); invoke('activate_tab', { id: t.id }); },
+    },
+    fav,
+    h('span', { class: 'tab-title', text: tabTitle(t) }),
+    h('button', {
+      class: 'tab-close', title: 'Close tab (Ctrl+W)',
+      onclick: (e) => { e.stopPropagation(); invoke('close_tab', { id: t.id }); },
+    }, icon('close')));
+  }));
+  updateToolbar();
+}
+
+function updateToolbar() {
+  const t = activeTab();
+  if (!S.editing) $('#address').value = t ? shownUrl(t.url) : '';
+  const loading = !!(t && t.loading);
+  const rb = $('#btn-reload');
+  rb.replaceChildren(icon(loading ? 'stop' : 'reload'));
+  rb.title = loading ? 'Stop' : 'Reload (F5)';
+  const u = t ? t.url : '';
+  $('#secure').replaceChildren(
+    u.startsWith('https://') ? icon('lock')
+      : isDoc(u) ? icon('file')
+        : u.startsWith('http://') && !isInternal(u) ? h('span', { class: 'plain', text: 'http' })
+          : icon('search'));
+  $('#btn-star').classList.toggle('on', !!(t && S.favorites.some((f) => f.target === t.url)));
+}
+
+function renderFavs() {
+  const box = $('#favs');
+  box.replaceChildren(...S.favorites.map((f, i) => h('button', {
+    class: 'fav',
+    title: `${f.name}\n${f.target}${i < 9 ? `\nAlt+${i + 1}` : ''}${f.keyword ? `\nKeyword: ${f.keyword}` : ''}${f.warm ? '\nKept pre-loaded for instant opening' : ''}`,
+    onclick: (e) => openFav(f.id, e.ctrlKey || e.shiftKey),
+    onauxclick: (e) => { if (e.button === 1) openFav(f.id, true); },
+    oncontextmenu: (e) => { e.preventDefault(); openSettings('favorites'); },
+  },
+  i < 9 ? h('span', { class: 'fav-n', text: String(i + 1) }) : null,
+  icon(kindIcon(f.kind)),
+  h('span', { class: 'fav-name', text: f.name }),
+  f.warm ? h('span', { class: 'warm', text: '⚡' }) : null)));
+  if (!S.favorites.length) {
+    box.append(h('span', { class: 'hint', text: 'Ctrl+D or ☆ adds the current page. Folders and programs: ⚙ → Favourites. Alt+1…9 opens them.' }));
+  }
+  updateToolbar();
+}
+
+async function openFav(id, newTab) {
+  await closeOverlay();
+  invoke('open_favorite', { id, newTab: !!newTab }).catch(fail);
+}
+
+async function addFavorite() {
+  try {
+    const f = await invoke('add_current_favorite');
+    setTimeout(() => {
+      const i = S.favorites.findIndex((x) => x.id === f.id);
+      toast(`★ Added “${f.name}”${i >= 0 && i < 9 ? ` — open it with Alt+${i + 1}` : ''}`);
+    }, 50);
+  } catch (e) { fail(e); }
+}
+
+// ------------------------------------------------------------------ overlay
+
+async function openOverlay(name) {
+  document.querySelectorAll('#overlay .panel').forEach((p) => { p.hidden = p.dataset.panel !== name; });
+  $('#overlay').hidden = false;
+  const was = S.overlay;
+  S.overlay = name;
+  if (!was) await invoke('set_overlay', { open: true }).catch(() => {});
+}
+
+async function closeOverlay(focusPage) {
+  if (!S.overlay) return;
+  S.overlay = null;
+  $('#overlay').hidden = true;
+  document.querySelectorAll('#overlay .panel').forEach((p) => { p.hidden = true; });
+  await invoke('set_overlay', { open: false }).catch(() => {});
+  if (focusPage) invoke('focus_content').catch(() => {});
+  if (S.dialogs.length && !S.dialog) setTimeout(nextDialog, 30);
+}
+
+// ------------------------------------------------------------------ address bar + suggestions
+
+const address = () => $('#address');
+
+function focusAddress() {
+  const a = address();
+  a.focus();
+  a.select();
+}
+
+let suggestTimer = null;
+function onAddressInput() {
+  S.editing = true;
+  const q = address().value.trim();
+  if (!q) { if (S.overlay === 'suggest') closeOverlay(); return; }
+  if (S.overlay !== 'suggest') openOverlay('suggest');
+  clearTimeout(suggestTimer);
+  suggestTimer = setTimeout(() => runSuggest(q), 50);
+}
+
+async function runSuggest(q) {
+  const seq = ++S.suggestSeq;
+  let res;
+  try { res = await invoke('suggest', { query: q }); } catch (e) { res = { favorites: [], history: [], index: [] }; }
+  if (seq !== S.suggestSeq || S.overlay !== 'suggest') return;
+  const items = [{ kind: 'go', group: '', title: q, sub: 'Open address, path or keyword — or search', icon: 'arrow', input: q }];
+  for (const f of res.favorites) {
+    items.push({ kind: 'fav', group: 'Favourites', id: f.id, title: f.name, sub: f.target, icon: kindIcon(f.kind), badge: f.keyword ? `keyword: ${f.keyword}` : null });
+  }
+  const seen = new Set();
+  for (const x of res.history) {
+    seen.add(x.url);
+    items.push({ kind: 'url', group: 'History', url: x.url, title: x.title || x.url, sub: x.url, icon: 'history', badge: `${x.visits}×` });
+  }
+  for (const x of res.index) {
+    if (seen.has(x.url)) continue;
+    items.push({
+      kind: 'url', group: 'Found in your pages', url: x.url, title: x.title || x.url, sub: x.url,
+      icon: x.depth ? 'link' : 'file', snippet: x.snippet, badge: x.depth ? 'linked page' : null,
+    });
+  }
+  items.push({ kind: 'web', group: 'Web', title: `Search the web for “${q}”`, icon: 'search', input: `? ${q}` });
+  S.items = items;
+  S.sel = 0;
+  renderSuggest();
+}
+
+function renderSuggest() {
+  const box = $('#suggest-list');
+  const out = [];
+  let group = null;
+  S.items.forEach((it, i) => {
+    if (it.group && it.group !== group) { group = it.group; out.push(h('div', { class: 'sg-head', text: group })); }
+    out.push(h('div', {
+      class: 'sg' + (i === S.sel ? ' sel' : ''),
+      onmousedown: (e) => e.preventDefault(), // keep focus in the address bar
+      onclick: (e) => activateItem(it, e.ctrlKey || e.shiftKey),
+      onmouseenter: () => { S.sel = i; highlight(); },
+    },
+    icon(it.icon || 'globe'),
+    h('div', { class: 'sg-title', text: it.title }),
+    it.badge ? h('span', { class: 'sg-badge', text: it.badge }) : null,
+    it.sub ? h('div', { class: 'sg-sub', text: it.sub }) : null,
+    it.snippet ? h('div', { class: 'sg-snip', html: it.snippet }) : null));
+  });
+  box.replaceChildren(...out);
+}
+
+function highlight() {
+  document.querySelectorAll('#suggest-list .sg').forEach((el, i) => el.classList.toggle('sel', i === S.sel));
+  const sel = document.querySelectorAll('#suggest-list .sg')[S.sel];
+  if (sel) sel.scrollIntoView({ block: 'nearest' });
+}
+
+async function activateItem(it, newTab) {
+  S.editing = false;
+  address().blur();
+  await closeOverlay();
+  if (it.kind === 'fav') return openFav(it.id, newTab);
+  const input = it.kind === 'url' ? it.url : it.input;
+  invoke('navigate_input', { input, newTab: !!newTab }).catch(fail);
+  updateToolbar();
+}
+
+function wireAddressBar() {
+  const a = address();
+  a.addEventListener('focus', () => { S.editing = true; setTimeout(() => a.select(), 0); });
+  a.addEventListener('blur', () => {
+    setTimeout(() => {
+      if (document.activeElement !== a && S.overlay !== 'suggest') { S.editing = false; updateToolbar(); }
+    }, 120);
+  });
+  a.addEventListener('input', onAddressInput);
+  a.addEventListener('keydown', (e) => {
+    if (e.key === 'ArrowDown' && S.overlay === 'suggest') {
+      e.preventDefault(); S.sel = Math.min(S.items.length - 1, S.sel + 1); highlight();
+    } else if (e.key === 'ArrowUp' && S.overlay === 'suggest') {
+      e.preventDefault(); S.sel = Math.max(0, S.sel - 1); highlight();
+    } else if (e.key === 'Enter') {
+      e.preventDefault();
+      const newTab = e.altKey || (e.ctrlKey && e.shiftKey);
+      const it = S.overlay === 'suggest' && S.items[S.sel];
+      const value = a.value.trim();
+      if (it && !(it.kind === 'go' && it.input !== value)) activateItem(it, newTab);
+      else if (value) activateItem({ kind: 'go', input: value }, newTab);
+    } else if (e.key === 'Escape') {
+      e.preventDefault(); e.stopPropagation();
+      S.editing = false;
+      closeOverlay(true);
+      updateToolbar();
+    }
+  });
+}
+
+// ------------------------------------------------------------------ index search panel
+
+async function openSearch(q) {
+  await openOverlay('search');
+  const inp = $('#search-input');
+  if (q) inp.value = q;
+  inp.focus();
+  inp.select();
+  invoke('index_stats').then((s) => { $('#index-count').textContent = `${s.pages.toLocaleString()} pages indexed`; }).catch(() => {});
+  runSearch();
+}
+
+let searchTimer = null;
+async function runSearch() {
+  const q = $('#search-input').value.trim();
+  const list = $('#search-results');
+  if (!q) {
+    list.replaceChildren(h('p', { class: 'muted', text: 'Every page you open is indexed together with the pages it links to (one level down), including linked PDF, Word and Excel files. Type words to search them.' }));
+    return;
+  }
+  const seq = ++S.searchSeq;
+  const hits = await invoke('search_index', { query: q, limit: 80 }).catch(() => []);
+  if (seq !== S.searchSeq) return;
+  list.replaceChildren(...(hits.length ? hits.map((x) => h('a', {
+    class: 'hit', href: '#',
+    onclick: async (e) => {
+      e.preventDefault();
+      const newTab = e.ctrlKey || e.shiftKey;
+      await closeOverlay();
+      invoke('navigate_input', { input: x.url, newTab }).catch(fail);
+    },
+  },
+  h('div', { class: 'hit-title', text: x.title || x.url }),
+  h('div', { class: 'hit-url', text: x.url }),
+  h('div', { class: 'hit-snippet', html: x.snippet }),
+  x.depth ? h('div', { class: 'hit-parent', text: `Linked from ${x.parent}` }) : null)) : [h('p', { class: 'muted', text: 'No matches yet.' })]));
+}
+
+// ------------------------------------------------------------------ settings panel
+
+async function openSettings(tab) {
+  if (tab) S.settingsTab = tab;
+  if (S.settingsTab === 'favorites') S.favDraft = S.favorites.map((f) => ({ ...f }));
+  await openOverlay('settings');
+  renderSettings();
+}
+
+function renderSettings() {
+  document.querySelectorAll('#settings-nav button').forEach((b) => b.classList.toggle('on', b.dataset.tab === S.settingsTab));
+  // fresh container each time, so a slow async render of a previous tab can't append here
+  const body = h('div');
+  $('#settings-body').replaceChildren(body);
+  ({ favorites: renderFavEditor, logins: renderLogins, index: renderIndexTab, settings: renderSettingsForm, help: renderHelp })[S.settingsTab](body);
+}
+
+function field(label, input, help) {
+  return h('div', { class: 'field' }, h('label', { text: label }), input, help ? h('div', { class: 'help', text: help }) : null);
+}
+
+// ---- favourites
+function renderFavEditor(body) {
+  const rows = S.favDraft.map((f, i) => h('tr', null,
+    h('td', { class: 'muted', text: i < 9 ? `Alt+${i + 1}` : '' }),
+    h('td', null, h('input', { type: 'text', value: f.name, placeholder: 'Name', oninput: (e) => { f.name = e.target.value; } })),
+    h('td', null, h('input', { type: 'text', value: f.target, placeholder: 'https://…  \\\\server\\share  C:\\Tools\\app.exe', oninput: (e) => { f.target = e.target.value; f.kind = 'auto'; } })),
+    h('td', null, h('input', { type: 'text', value: f.keyword, placeholder: 'keyword', oninput: (e) => { f.keyword = e.target.value; } })),
+    h('td', null, h('input', { type: 'text', value: f.args, placeholder: 'program args', oninput: (e) => { f.args = e.target.value; } })),
+    h('td', { title: 'Keep pre-loaded in the background so it opens instantly (web pages only)' },
+      h('input', { type: 'checkbox', checked: !!f.warm, onchange: (e) => { f.warm = e.target.checked; } })),
+    h('td', { class: 'row-actions' },
+      h('button', { class: 'mini', title: 'Move up', text: '↑', onclick: () => { if (i > 0) { [S.favDraft[i - 1], S.favDraft[i]] = [S.favDraft[i], S.favDraft[i - 1]]; renderSettings(); } } }),
+      h('button', { class: 'mini', title: 'Move down', text: '↓', onclick: () => { if (i < S.favDraft.length - 1) { [S.favDraft[i + 1], S.favDraft[i]] = [S.favDraft[i], S.favDraft[i + 1]]; renderSettings(); } } }),
+      h('button', { class: 'mini', title: 'Remove', text: '✕', onclick: () => { S.favDraft.splice(i, 1); renderSettings(); } }))));
+  body.append(
+    h('p', { class: 'note', text: 'Favourites can be web pages, folders (opened in Explorer) or programs (.exe, .bat, .lnk…). The first nine open with Alt+1…Alt+9; a keyword opens it from the address bar. ⚡ = kept pre-loaded for instant opening.' }),
+    h('table', { class: 'edit' },
+      h('thead', null, h('tr', null, ['', 'Name', 'Address / folder / program', 'Keyword', 'Arguments', '⚡', ''].map((t) => h('th', { text: t })))),
+      h('tbody', null, rows)),
+    h('div', { class: 'toolbar-row' },
+      h('button', { class: 'btn', text: '+ Add', onclick: () => { S.favDraft.push({ id: '', name: '', target: '', kind: 'auto', keyword: '', args: '', warm: false }); renderSettings(); } }),
+      h('span', { style: 'flex:1' }),
+      h('button', { class: 'btn', text: 'Revert', onclick: () => { S.favDraft = S.favorites.map((f) => ({ ...f })); renderSettings(); } }),
+      h('button', {
+        class: 'btn primary', text: 'Save favourites',
+        onclick: async () => {
+          try {
+            const saved = await invoke('save_favorites', { favorites: S.favDraft });
+            S.favorites = saved; S.favDraft = saved.map((f) => ({ ...f }));
+            renderFavs(); renderSettings(); toast('Favourites saved');
+          } catch (e) { fail(e); }
+        },
+      })));
+}
+
+// ---- auto-login
+async function renderLogins(body) {
+  try { S.logins = await invoke('list_logins'); } catch (e) { S.logins = []; }
+  const draft = S.editingLogin || { id: '', urlPrefix: '', username: '', password: '', usernameSelector: '', passwordSelector: '', submitSelector: '', autoSubmit: true };
+  const inp = (key, ph, type) => h('input', { type: type || 'text', value: draft[key] || '', placeholder: ph || '', oninput: (e) => { draft[key] = e.target.value; } });
+  body.append(
+    h('p', { class: 'note', text: 'Saved logins are filled in automatically (and optionally submitted) when the page loads. Passwords are kept in the Windows Credential Manager, not in Ferro\'s files. For intranet sites that use Windows sign-in (NTLM / Kerberos), add the hosts under Settings → “Windows single sign-on hosts” instead — no password needed.' }),
+    h('div', { class: 'section-title', text: `Saved logins (${S.logins.length})` }),
+    ...(S.logins.length ? S.logins.map((l) => h('div', { class: 'login-row' },
+      h('div', { class: 'grow', title: l.urlPrefix }, h('b', { text: l.username || '(no username)' }), ' — ', l.urlPrefix),
+      l.autoSubmit ? h('span', { class: 'pill', text: 'auto sign-in' }) : h('span', { class: 'pill', text: 'fill only' }),
+      h('button', { class: 'btn', text: 'Edit', onclick: () => { S.editingLogin = { ...l, password: '' }; renderSettings(); } }),
+      h('button', {
+        class: 'btn danger', text: 'Delete',
+        onclick: async () => { try { S.logins = await invoke('delete_login', { id: l.id }); renderSettings(); } catch (e) { fail(e); } },
+      }))) : [h('p', { class: 'muted', text: 'None yet. Sign in to a site and Ferro will offer to save it, or add one below.' })]),
+    h('div', { class: 'section-title', text: draft.id ? 'Edit login' : 'Add a login' }),
+    h('div', { class: 'card' },
+      h('div', { class: 'grid-form' },
+        field('Login page address', inp('urlPrefix', 'https://portal.corp.local/login'), 'Filled on this site (same scheme, host and port) under this path.'),
+        field('Username', inp('username', 'jdoe or jdoe@corp.com')),
+        field(draft.id ? 'Password (leave empty to keep)' : 'Password', inp('password', '', 'password')),
+        h('div', { class: 'field check' }, h('label', null,
+          h('input', { type: 'checkbox', checked: !!draft.autoSubmit, onchange: (e) => { draft.autoSubmit = e.target.checked; } }),
+          'Sign in automatically (press the login button)'))),
+      h('details', null, h('summary', { text: 'Advanced: CSS selectors (only if the page is unusual)' }),
+        h('div', { class: 'grid-form' },
+          field('Username field', inp('usernameSelector', '#username')),
+          field('Password field', inp('passwordSelector', '#password')),
+          field('Login button', inp('submitSelector', 'button[type=submit]')))),
+      h('div', { class: 'toolbar-row' },
+        draft.id ? h('button', { class: 'btn', text: 'Cancel', onclick: () => { S.editingLogin = null; renderSettings(); } }) : null,
+        h('button', {
+          class: 'btn primary', text: draft.id ? 'Save changes' : 'Add login',
+          onclick: async () => {
+            try {
+              S.logins = await invoke('save_login', { login: draft });
+              S.editingLogin = null; toast('Login saved'); renderSettings();
+            } catch (e) { fail(e); }
+          },
+        }))));
+}
+
+// ---- index
+async function renderIndexTab(body) {
+  let pages = 0;
+  try { pages = (await invoke('index_stats')).pages; } catch (e) { /* ignore */ }
+  body.append(
+    h('div', { class: 'section-title', text: `${pages.toLocaleString()} pages in your local index` }),
+    h('p', { class: 'note', text: 'When a page finishes loading, its text is indexed and the pages it links to are fetched in the background (same site, using your own sign-in) and indexed too, including linked PDF, Word, Excel and CSV files. Nothing leaves your computer.' }),
+    h('div', { class: 'toolbar-row' },
+      h('button', { class: 'btn primary', text: 'Search the index', onclick: () => openSearch() }),
+      h('button', {
+        class: 'btn danger', text: 'Clear index',
+        onclick: async () => { if (confirm('Delete the whole search index? Pages are re-indexed as you browse.')) { await invoke('clear_index').catch(fail); renderSettings(); } },
+      }),
+      h('button', {
+        class: 'btn danger', text: 'Clear history',
+        onclick: async () => { if (confirm('Delete browsing history (used for suggestions and pre-loading)?')) { await invoke('clear_history').catch(fail); toast('History cleared'); } },
+      })));
+}
+
+// ---- settings
+const SETTINGS_FORM = [
+  ['General', [
+    ['homePage', 'text', 'Home page', 'Empty = Ferro new-tab page'],
+    ['searchEngine', 'text', 'Web search URL', '%s is replaced by your search'],
+    ['restoreSession', 'bool', 'Reopen tabs from last time'],
+  ]],
+  ['Intranet & speed', [
+    ['trustedHosts', 'list', 'Trusted intranet hosts', 'One per line, * wildcard (e.g. *.corp.local, intranet, 10.20.*). Pages here may open folders without asking, are pre-rendered on hover and can be pre-loaded.'],
+    ['integratedAuthHosts', 'list', 'Windows single sign-on hosts', 'NTLM / Kerberos auto-login, e.g. *.corp.local. Restart needed.'],
+    ['warmTabCount', 'number', 'Pages kept pre-loaded', 'Favourites marked ⚡ first, then your most-used intranet pages. ~50–150 MB RAM each.'],
+    ['warmRefreshMinutes', 'number', 'Refresh pre-loaded pages every (minutes)'],
+    ['prefetchLinks', 'bool', 'Prefetch links when you hover them'],
+    ['prerenderTrusted', 'bool', 'Fully pre-render intranet links on hover'],
+    ['diskCacheMb', 'number', 'Disk cache (MB)', 'Restart needed.'],
+    ['gpuFlags', 'bool', 'Extra GPU rasterisation (restart needed)'],
+  ]],
+  ['Indexing', [
+    ['indexingEnabled', 'bool', 'Index pages I visit'],
+    ['crawlOneLevel', 'bool', 'Also index pages they link to (one level down)'],
+    ['indexDocuments', 'bool', 'Index linked PDF / Word / Excel / CSV files'],
+    ['crawlCrossOrigin', 'bool', 'Follow links to other sites too (fetched without your cookies)'],
+    ['crawlMaxLinks', 'number', 'Max linked pages per page'],
+    ['crawlRefreshHours', 'number', 'Re-crawl a linked page after (hours)'],
+    ['crawlSkipPatterns', 'list', 'Never follow links containing', 'Protects against links that do something (logout, delete…).'],
+    ['indexExcludeHosts', 'list', 'Never index these hosts'],
+  ]],
+  ['Documents & programs', [
+    ['docViewerEnabled', 'bool', 'Show PDF / Word / Excel / CSV inside the browser'],
+    ['launchPolicy', 'select', 'When an intranet page opens a program', null, [['alwaysAsk', 'Always ask me'], ['trustedNoPrompt', 'Run without asking on trusted hosts']]],
+    ['allowedPrograms', 'list', 'Programs trusted hosts may start without asking', 'Full paths, * wildcard allowed (e.g. \\\\server\\tools\\*.exe).'],
+  ]],
+  ['Logins', [
+    ['offerSaveLogins', 'bool', 'Offer to save passwords'],
+    ['neverSaveHosts', 'list', 'Never offer for these hosts'],
+  ]],
+];
+
+async function renderSettingsForm(body) {
+  try { S.settings = await invoke('get_settings'); } catch (e) { /* keep last */ }
+  const draft = { ...S.settings };
+  for (const [section, fields] of SETTINGS_FORM) {
+    body.append(h('div', { class: 'section-title', text: section }));
+    const grid = h('div', { class: 'grid-form' });
+    for (const [key, type, label, help, options] of fields) {
+      let input;
+      if (type === 'bool') {
+        grid.append(h('div', { class: 'field check' }, h('label', null,
+          h('input', { type: 'checkbox', checked: !!draft[key], onchange: (e) => { draft[key] = e.target.checked; } }), label),
+        help ? h('div', { class: 'help', text: help }) : null));
+        continue;
+      }
+      if (type === 'list') {
+        input = h('textarea', { spellcheck: 'false', oninput: (e) => { draft[key] = e.target.value.split('\n').map((s) => s.trim()).filter(Boolean); } });
+        input.value = (draft[key] || []).join('\n');
+      } else if (type === 'number') {
+        input = h('input', { type: 'number', value: String(draft[key] ?? 0), min: '0', oninput: (e) => { draft[key] = Math.max(0, parseInt(e.target.value || '0', 10)); } });
+      } else if (type === 'select') {
+        input = h('select', { onchange: (e) => { draft[key] = e.target.value; } },
+          options.map(([v, t]) => h('option', { value: v, selected: draft[key] === v, text: t })));
+      } else {
+        input = h('input', { type: 'text', value: draft[key] || '', oninput: (e) => { draft[key] = e.target.value; } });
+      }
+      grid.append(field(label, input, help));
+    }
+    body.append(grid);
+  }
+  body.append(h('div', { class: 'toolbar-row' },
+    h('span', { style: 'flex:1' }),
+    h('button', {
+      class: 'btn primary', text: 'Save settings',
+      onclick: async () => {
+        try {
+          const restart = await invoke('save_settings', { settings: draft });
+          S.settings = draft;
+          toast(restart ? 'Saved. Restart Ferro to apply cache / GPU / single sign-on changes.' : 'Settings saved. New tabs use them right away.');
+        } catch (e) { fail(e); }
+      },
+    })));
+}
+
+// ---- help
+function renderHelp(body) {
+  const keys = [
+    ['Ctrl+T', 'New tab'], ['Ctrl+W', 'Close tab'], ['Ctrl+Tab / Ctrl+Shift+Tab', 'Next / previous tab'],
+    ['Ctrl+L', 'Address bar'], ['Ctrl+K (Ctrl+E inside pages)', 'Search your indexed pages'],
+    ['Ctrl+D', 'Add page to favourites'], ['Alt+1 … Alt+9', 'Open favourite 1–9'],
+    ['Alt+Enter in address bar', 'Open in new tab'], ['Ctrl+F', 'Find in page'], ['Ctrl + / Ctrl − / Ctrl+0', 'Zoom'],
+    ['F5', 'Reload'], ['Alt+← / Alt+→', 'Back / forward'], ['F12', 'Developer tools'], ['Middle-click / Ctrl+click', 'Open link in background tab'],
+  ];
+  body.append(
+    h('table', { class: 'keys' }, keys.map(([k, d]) => h('tr', null, h('td', null, h('kbd', { text: k })), h('td', { text: d })))),
+    h('div', { class: 'section-title', text: 'Tips' }),
+    h('p', { class: 'note', text: 'Type \\\\server\\share or C:\\Folder in the address bar to open it in Explorer; type a path to an .exe to run it. Links to file:// or \\\\server paths on intranet pages open Explorer directly (trusted hosts) or after asking.' }),
+    h('p', { class: 'note', text: 'Word files (.docx), Excel (.xlsx/.xls/.ods), CSV and PDF open in the built-in viewer. For .doc/.ppt/.pptx previews install LibreOffice.' }));
+}
+
+// ------------------------------------------------------------------ prompts (launch / save login)
+
+function enqueueDialog(d) {
+  S.dialogs.push(d);
+  if (!S.dialog) nextDialog();
+}
+
+function nextDialog() {
+  if (S.dialog || !S.dialogs.length) return;
+  S.dialog = S.dialogs.shift();
+  renderDialog(S.dialog);
+  openOverlay('dialog');
+}
+
+async function finishDialog() {
+  S.dialog = null;
+  if (S.dialogs.length) nextDialog();
+  else await closeOverlay(true);
+}
+
+async function answerLaunch(d, decision) {
+  await finishDialog();
+  invoke('resolve_launch', { id: d.id, decision }).catch(fail);
+}
+
+async function answerLogin(d, decision) {
+  await finishDialog();
+  invoke('resolve_save_login', { id: d.id, decision }).then(() => {
+    if (decision.startsWith('save')) toast('Login saved');
+  }).catch(fail);
+}
+
+function renderDialog(d) {
+  const box = $('#dialog-box');
+  if (d.type === 'launch') {
+    const what = { folder: 'open this folder', program: 'run this program', document: 'open this document', file: 'open this file' }[d.kind] || 'open this';
+    const cancel = h('button', { text: 'Cancel', onclick: () => answerLaunch(d, 'deny') });
+    box.replaceChildren(
+      h('div', { class: 'dlg-icon ' + d.kind }, icon(d.kind === 'program' ? 'app' : d.kind === 'folder' ? 'folder' : 'file')),
+      h('h2', { text: `${d.host || 'A page'} wants to ${what}` }),
+      h('code', { class: 'path', text: d.path }),
+      d.kind === 'program' ? h('p', { class: 'warn', text: 'Only run programs you recognise — they run with your Windows permissions.' }) : null,
+      h('div', { class: 'actions' },
+        h('button', { class: 'primary', text: d.kind === 'program' ? 'Run' : 'Open', onclick: () => answerLaunch(d, 'allow') }),
+        d.host ? h('button', {
+          text: d.kind === 'program' ? 'Run, and always allow this program from intranet pages' : `Open, and trust ${d.host}`,
+          onclick: () => answerLaunch(d, 'always'),
+        }) : null,
+        cancel));
+    setTimeout(() => (d.kind === 'program' ? cancel : $('#dialog-box .primary')).focus(), 30);
+  } else if (d.type === 'login') {
+    box.replaceChildren(
+      h('div', { class: 'dlg-icon' }, icon('lock')),
+      h('h2', { text: d.update ? `Update saved password for ${d.origin}?` : `Save password for ${d.origin}?` }),
+      h('p', null, 'User: ', h('b', { text: d.username || '(none)' })),
+      h('div', { class: 'actions' },
+        h('button', { class: 'primary', text: 'Save', onclick: () => answerLogin(d, 'save') }),
+        h('button', { text: 'Save & sign in automatically', onclick: () => answerLogin(d, 'save-auto') }),
+        h('button', { text: 'Never for this site', onclick: () => answerLogin(d, 'never') }),
+        h('button', { text: 'Not now', onclick: () => answerLogin(d, 'dismiss') })));
+    setTimeout(() => $('#dialog-box .primary').focus(), 30);
+  }
+}
+
+// ------------------------------------------------------------------ keyboard
+
+document.addEventListener('keydown', (e) => {
+  const k = (e.key || '').toLowerCase();
+  const ctrl = e.ctrlKey || e.metaKey;
+  if (ctrl && !e.shiftKey && k === 't') { e.preventDefault(); closeOverlay(); invoke('new_tab', {}).catch(fail); }
+  else if (ctrl && k === 'w') { e.preventDefault(); if (S.active) invoke('close_tab', { id: S.active }); }
+  else if (ctrl && k === 'l') { e.preventDefault(); focusAddress(); }
+  else if (ctrl && (k === 'k' || k === 'e')) { e.preventDefault(); openSearch(); }
+  else if (ctrl && k === 'd') { e.preventDefault(); addFavorite(); }
+  else if (ctrl && k === 'tab') { e.preventDefault(); invoke('cycle_tab', { delta: e.shiftKey ? -1 : 1 }); }
+  else if (e.altKey && /^Digit[1-9]$/.test(e.code || '')) {
+    e.preventDefault();
+    const f = S.favorites[Number(e.code.slice(5)) - 1];
+    if (f) openFav(f.id, false);
+  }
+  else if (e.key === 'F5' || (ctrl && k === 'r')) { e.preventDefault(); invoke('nav_action', { action: 'reload' }); }
+  else if (e.altKey && e.key === 'ArrowLeft') { e.preventDefault(); invoke('nav_action', { action: 'back' }); }
+  else if (e.altKey && e.key === 'ArrowRight') { e.preventDefault(); invoke('nav_action', { action: 'forward' }); }
+  else if (e.key === 'Escape' && S.overlay && S.overlay !== 'suggest') {
+    e.preventDefault();
+    if (S.overlay === 'dialog' && S.dialog) {
+      if (S.dialog.type === 'launch') answerLaunch(S.dialog, 'deny'); else answerLogin(S.dialog, 'dismiss');
+    } else closeOverlay(true);
+  }
+});
+
+// ------------------------------------------------------------------ start
+
+async function init() {
+  document.querySelectorAll('[data-icon]').forEach((b) => b.prepend(icon(b.dataset.icon)));
+
+  $('#btn-newtab').addEventListener('click', () => { closeOverlay(); invoke('new_tab', {}).catch(fail); });
+  $('#btn-back').addEventListener('click', () => invoke('nav_action', { action: 'back' }));
+  $('#btn-fwd').addEventListener('click', () => invoke('nav_action', { action: 'forward' }));
+  $('#btn-reload').addEventListener('click', () => {
+    const t = activeTab();
+    invoke('nav_action', { action: t && t.loading ? 'stop' : 'reload' });
+  });
+  $('#btn-home').addEventListener('click', () => { closeOverlay(); invoke('nav_action', { action: 'home' }).catch(fail); });
+  $('#btn-star').addEventListener('click', () => {
+    const t = activeTab();
+    if (t && S.favorites.some((f) => f.target === t.url)) openSettings('favorites'); else addFavorite();
+  });
+  $('#btn-search').addEventListener('click', () => (S.overlay === 'search' ? closeOverlay(true) : openSearch()));
+  $('#btn-menu').addEventListener('click', () => (S.overlay === 'settings' ? closeOverlay(true) : openSettings()));
+  document.querySelectorAll('#settings-nav button').forEach((b) => b.addEventListener('click', () => openSettings(b.dataset.tab)));
+  document.querySelectorAll('[data-close]').forEach((b) => b.addEventListener('click', () => closeOverlay(true)));
+  $('#search-input').addEventListener('input', () => { clearTimeout(searchTimer); searchTimer = setTimeout(runSearch, 80); });
+  wireAddressBar();
+
+  await listen('tabs', (e) => { S.tabs = e.payload.tabs; S.active = e.payload.active; renderTabs(); });
+  await listen('favorites', (e) => { S.favorites = e.payload; renderFavs(); });
+  await listen('toast', (e) => toast(e.payload.message, e.payload.path));
+  await listen('launch-request', (e) => enqueueDialog({ type: 'launch', ...e.payload }));
+  await listen('save-login-offer', (e) => enqueueDialog({ type: 'login', ...e.payload }));
+  await listen('ui-action', (e) => {
+    const a = e.payload.action;
+    if (a === 'focus-address') { closeOverlay(); focusAddress(); }
+    else if (a === 'search') openSearch();
+    else if (a === 'add-favorite') addFavorite();
+  });
+
+  try {
+    const st = await invoke('get_state');
+    S.tabs = st.tabs; S.active = st.active; S.favorites = st.favorites; S.settings = st.settings; S.indexed = st.indexedPages;
+  } catch (e) { fail(e); }
+  renderTabs();
+  renderFavs();
+}
+
+init();

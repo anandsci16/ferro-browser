@@ -1,0 +1,507 @@
+//! Commands for the browser UI (and a few for the built-in new-tab page).
+
+use crate::browser::{self, Input, Tab};
+use crate::history::HistoryItem;
+use crate::indexer::Hit;
+use crate::settings::{save_json, FavKind, Favorite, SavedLogin, Settings};
+use crate::state::AppState;
+use crate::util::{is_http, short_id};
+use serde::{Deserialize, Serialize};
+use tauri::{AppHandle, Emitter, Manager, State};
+
+fn err<E: std::fmt::Display>(e: E) -> String {
+    e.to_string()
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UiState {
+    pub tabs: Vec<Tab>,
+    pub active: Option<u32>,
+    pub favorites: Vec<Favorite>,
+    pub settings: Settings,
+    pub indexed_pages: u64,
+}
+
+#[tauri::command]
+pub fn get_state(state: State<'_, AppState>) -> UiState {
+    let (tabs, active) = {
+        let b = state.browser.lock();
+        (b.tabs.clone(), b.active)
+    };
+    UiState {
+        tabs,
+        active,
+        favorites: state.favorites.read().clone(),
+        settings: state.settings.read().clone(),
+        indexed_pages: state.indexer.num_docs(),
+    }
+}
+
+// ------------------------------------------------------------------ tabs & navigation
+
+#[tauri::command]
+pub async fn new_tab(app: AppHandle, url: Option<String>) -> Result<(), String> {
+    match url {
+        Some(u) if !u.trim().is_empty() => browser::open_url(&app, &u, true).await,
+        _ => browser::create_tab(&app, None, true).map(|_| ()),
+    }
+}
+
+#[tauri::command]
+pub async fn close_tab(app: AppHandle, id: u32) -> Result<(), String> {
+    browser::close_tab(&app, id)
+}
+
+#[tauri::command]
+pub async fn activate_tab(app: AppHandle, id: u32) -> Result<(), String> {
+    browser::activate_tab(&app, id);
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn cycle_tab(app: AppHandle, delta: i32) -> Result<(), String> {
+    browser::cycle_tab(&app, delta);
+    Ok(())
+}
+
+/// What you typed in the address bar: URL, intranet host, folder / program path,
+/// favourite keyword, or a search.
+#[tauri::command]
+pub async fn navigate_input(
+    app: AppHandle,
+    input: String,
+    new_tab: Option<bool>,
+) -> Result<(), String> {
+    let new_tab = new_tab.unwrap_or(false);
+    match browser::classify_input(&app, &input) {
+        Input::Favorite(id) => open_favorite_by_id(&app, &id, new_tab).await,
+        Input::Path(p) => {
+            let path = crate::launcher::parse_target(&p).ok_or("empty path")?;
+            crate::launcher::open_user_target(&app, path, "").await
+        }
+        Input::Url(u) => browser::open_url(&app, &u, new_tab).await,
+        Input::Search(q) => {
+            if q.is_empty() {
+                return Ok(());
+            }
+            let url = browser::search_url(&app, &q);
+            browser::open_url(&app, &url, new_tab).await
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn nav_action(app: AppHandle, action: String) -> Result<(), String> {
+    if action == "home" {
+        let home = app.state::<AppState>().settings.read().home_page.clone();
+        let target = if home.trim().is_empty() {
+            browser::newtab_url()
+        } else {
+            home
+        };
+        return browser::open_url(&app, &target, false).await;
+    }
+    let Some(wv) = browser::active_webview(&app) else {
+        return Ok(());
+    };
+    match action.as_str() {
+        "back" => wv.eval("history.back()").map_err(err),
+        "forward" => wv.eval("history.forward()").map_err(err),
+        "reload" => wv.reload().map_err(err),
+        "hard-reload" => wv.eval("location.reload()").map_err(err),
+        "stop" => wv.eval("window.stop()").map_err(err),
+        "print" => wv.eval("window.print()").map_err(err),
+        "find" => {
+            // WebView2 has a built-in find bar on Ctrl+F; focus the page so it gets the key.
+            wv.set_focus().map_err(err)
+        }
+        _ => Ok(()),
+    }
+}
+
+/// The UI webview expands over the page while a panel / suggestion list is open.
+#[tauri::command]
+pub async fn set_overlay(app: AppHandle, open: bool) -> Result<(), String> {
+    app.state::<AppState>().browser.lock().overlay = open;
+    browser::layout(&app);
+    if open {
+        if let Some(ui) = app.get_webview(browser::UI_LABEL) {
+            let _ = ui.set_focus();
+        }
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn focus_content(app: AppHandle) -> Result<(), String> {
+    browser::focus_active(&app);
+    Ok(())
+}
+
+// ------------------------------------------------------------------ search & suggestions
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Suggestions {
+    pub favorites: Vec<Favorite>,
+    pub history: Vec<HistoryItem>,
+    pub index: Vec<Hit>,
+}
+
+#[tauri::command]
+pub async fn suggest(app: AppHandle, query: String) -> Result<Suggestions, String> {
+    let q = query.trim().to_string();
+    if q.is_empty() {
+        return Ok(Suggestions {
+            favorites: vec![],
+            history: vec![],
+            index: vec![],
+        });
+    }
+    let app2 = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let st = app2.state::<AppState>();
+        let ql = q.to_lowercase();
+        let favorites: Vec<Favorite> = st
+            .favorites
+            .read()
+            .iter()
+            .filter(|f| {
+                f.name.to_lowercase().contains(&ql)
+                    || f.target.to_lowercase().contains(&ql)
+                    || (!f.keyword.is_empty() && f.keyword.to_lowercase().starts_with(&ql))
+            })
+            .take(6)
+            .cloned()
+            .collect();
+        let history = st.history.search(&q, 6);
+        let index = st.indexer.search(&q, 10).unwrap_or_default();
+        Ok(Suggestions {
+            favorites,
+            history,
+            index,
+        })
+    })
+    .await
+    .map_err(err)?
+}
+
+#[tauri::command]
+pub async fn search_index(
+    app: AppHandle,
+    query: String,
+    limit: Option<usize>,
+) -> Result<Vec<Hit>, String> {
+    let app2 = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        app2.state::<AppState>()
+            .indexer
+            .search(&query, limit.unwrap_or(50).min(500))
+    })
+    .await
+    .map_err(err)?
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IndexStats {
+    pub pages: u64,
+}
+
+#[tauri::command]
+pub fn index_stats(state: State<'_, AppState>) -> IndexStats {
+    IndexStats {
+        pages: state.indexer.num_docs(),
+    }
+}
+
+#[tauri::command]
+pub async fn clear_index(app: AppHandle) -> Result<(), String> {
+    let st = app.state::<AppState>();
+    st.indexer.clear()?;
+    st.history.clear_crawled();
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn clear_history(app: AppHandle) -> Result<(), String> {
+    app.state::<AppState>().history.clear_history();
+    Ok(())
+}
+
+#[tauri::command]
+pub fn get_top_sites(state: State<'_, AppState>, limit: Option<usize>) -> Vec<HistoryItem> {
+    state.history.top_sites(limit.unwrap_or(12).min(100))
+}
+
+// ------------------------------------------------------------------ favourites
+
+fn detect_kind(target: &str) -> FavKind {
+    let t = target.trim();
+    let lower = t.to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        return FavKind::Url;
+    }
+    if crate::launcher::looks_like_path(t) {
+        let ext = crate::util::ext_of(t);
+        if crate::launcher::EXEC_EXTS.contains(&ext.as_str()) {
+            return FavKind::Program;
+        }
+        if !ext.is_empty() && !t.ends_with(['\\', '/']) {
+            return FavKind::File;
+        }
+        return FavKind::Folder;
+    }
+    FavKind::Url
+}
+
+fn normalize_favorite(mut f: Favorite) -> Option<Favorite> {
+    f.target = f.target.trim().to_string();
+    if f.target.is_empty() {
+        return None;
+    }
+    if f.id.is_empty() {
+        f.id = short_id();
+    }
+    if f.kind == FavKind::Auto {
+        f.kind = detect_kind(&f.target);
+    }
+    if f.kind == FavKind::Url && !is_http(&f.target) {
+        f.target = format!("https://{}", f.target.trim_start_matches("//"));
+    }
+    if f.name.trim().is_empty() {
+        f.name = f.target.clone();
+    }
+    f.warm = f.warm && f.kind == FavKind::Url;
+    Some(f)
+}
+
+fn store_favorites(app: &AppHandle, list: Vec<Favorite>) -> Result<Vec<Favorite>, String> {
+    let st = app.state::<AppState>();
+    *st.favorites.write() = list.clone();
+    save_json(&st.dirs.config.join("favorites.json"), &list).map_err(err)?;
+    let _ = app.emit_to(browser::UI_LABEL, "favorites", list.clone());
+    Ok(list)
+}
+
+#[tauri::command]
+pub fn get_favorites(state: State<'_, AppState>) -> Vec<Favorite> {
+    state.favorites.read().clone()
+}
+
+#[tauri::command]
+pub async fn save_favorites(
+    app: AppHandle,
+    favorites: Vec<Favorite>,
+) -> Result<Vec<Favorite>, String> {
+    let list: Vec<Favorite> = favorites
+        .into_iter()
+        .filter_map(normalize_favorite)
+        .collect();
+    let saved = store_favorites(&app, list)?;
+    let app2 = app.clone();
+    tauri::async_runtime::spawn(async move { browser::ensure_warm(&app2).await });
+    Ok(saved)
+}
+
+#[tauri::command]
+pub async fn add_current_favorite(app: AppHandle) -> Result<Favorite, String> {
+    let tab = app
+        .state::<AppState>()
+        .browser
+        .lock()
+        .active_tab()
+        .cloned()
+        .ok_or("no tab")?;
+    if !is_http(&tab.url) {
+        return Err(
+            "Only web pages can be added from here; use Favourites → Add for folders and programs."
+                .into(),
+        );
+    }
+    let mut list = app.state::<AppState>().favorites.read().clone();
+    if let Some(existing) = list.iter().find(|f| f.target == tab.url) {
+        return Ok(existing.clone());
+    }
+    let fav = normalize_favorite(Favorite {
+        name: if tab.title.is_empty() {
+            tab.url.clone()
+        } else {
+            tab.title.clone()
+        },
+        target: tab.url.clone(),
+        kind: FavKind::Url,
+        ..Default::default()
+    })
+    .ok_or("invalid")?;
+    list.push(fav.clone());
+    store_favorites(&app, list)?;
+    Ok(fav)
+}
+
+pub async fn open_favorite_by_id(app: &AppHandle, id: &str, new_tab: bool) -> Result<(), String> {
+    let fav = app
+        .state::<AppState>()
+        .favorites
+        .read()
+        .iter()
+        .find(|f| f.id == id)
+        .cloned()
+        .ok_or("favourite not found")?;
+    match fav.kind {
+        FavKind::Url | FavKind::Auto => browser::open_url(app, &fav.target, new_tab).await,
+        FavKind::Folder | FavKind::Program | FavKind::File => {
+            let path = crate::launcher::parse_target(&fav.target).ok_or("empty path")?;
+            crate::launcher::open_user_target(app, path, &fav.args).await
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn open_favorite(
+    app: AppHandle,
+    id: String,
+    new_tab: Option<bool>,
+) -> Result<(), String> {
+    open_favorite_by_id(&app, &id, new_tab.unwrap_or(false)).await
+}
+
+// ------------------------------------------------------------------ settings
+
+#[tauri::command]
+pub fn get_settings(state: State<'_, AppState>) -> Settings {
+    state.settings.read().clone()
+}
+
+/// Returns true when a restart is needed for some changes to apply.
+#[tauri::command]
+pub async fn save_settings(app: AppHandle, settings: Settings) -> Result<bool, String> {
+    let st = app.state::<AppState>();
+    let restart = {
+        let mut s = st.settings.write();
+        let restart = s.restart_needed(&settings);
+        *s = settings.clone();
+        restart
+    };
+    save_json(&st.dirs.config.join("settings.json"), &settings).map_err(err)?;
+    let app2 = app.clone();
+    tauri::async_runtime::spawn(async move { browser::ensure_warm(&app2).await });
+    Ok(restart)
+}
+
+// ------------------------------------------------------------------ auto-login
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LoginInput {
+    #[serde(default)]
+    pub id: String,
+    pub url_prefix: String,
+    #[serde(default)]
+    pub username: String,
+    /// Empty = keep the stored password.
+    #[serde(default)]
+    pub password: String,
+    #[serde(default)]
+    pub username_selector: String,
+    #[serde(default)]
+    pub password_selector: String,
+    #[serde(default)]
+    pub submit_selector: String,
+    #[serde(default)]
+    pub auto_submit: bool,
+}
+
+#[tauri::command]
+pub fn list_logins(state: State<'_, AppState>) -> Vec<SavedLogin> {
+    state.logins.read().clone()
+}
+
+#[tauri::command]
+pub async fn save_login(app: AppHandle, login: LoginInput) -> Result<Vec<SavedLogin>, String> {
+    let url = url::Url::parse(login.url_prefix.trim()).map_err(|_| {
+        "Enter the full address of the login page, e.g. https://portal.corp.local/login"
+    })?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err("Only http(s) pages can have auto-login.".into());
+    }
+    let id = if login.id.is_empty() {
+        short_id()
+    } else {
+        login.id.clone()
+    };
+    if !login.password.is_empty() {
+        let (pid, pw) = (id.clone(), login.password.clone());
+        tauri::async_runtime::spawn_blocking(move || crate::autologin::set_password(&pid, &pw))
+            .await
+            .map_err(err)??;
+    } else if login.id.is_empty() {
+        return Err("Enter a password.".into());
+    }
+    let st = app.state::<AppState>();
+    let saved = SavedLogin {
+        id: id.clone(),
+        url_prefix: url.to_string(),
+        username: login.username,
+        username_selector: login.username_selector.trim().to_string(),
+        password_selector: login.password_selector.trim().to_string(),
+        submit_selector: login.submit_selector.trim().to_string(),
+        auto_submit: login.auto_submit,
+    };
+    let list = {
+        let mut logins = st.logins.write();
+        match logins.iter_mut().find(|l| l.id == id) {
+            Some(l) => *l = saved,
+            None => logins.push(saved),
+        }
+        logins.clone()
+    };
+    save_json(&st.dirs.config.join("logins.json"), &list).map_err(err)?;
+    Ok(list)
+}
+
+#[tauri::command]
+pub async fn delete_login(app: AppHandle, id: String) -> Result<Vec<SavedLogin>, String> {
+    let pid = id.clone();
+    let _ =
+        tauri::async_runtime::spawn_blocking(move || crate::autologin::delete_password(&pid)).await;
+    let st = app.state::<AppState>();
+    let list = {
+        let mut logins = st.logins.write();
+        logins.retain(|l| l.id != id);
+        logins.clone()
+    };
+    save_json(&st.dirs.config.join("logins.json"), &list).map_err(err)?;
+    Ok(list)
+}
+
+#[tauri::command]
+pub async fn resolve_save_login(
+    app: AppHandle,
+    id: String,
+    decision: String,
+) -> Result<(), String> {
+    crate::autologin::resolve_offer(app, id, decision).await
+}
+
+// ------------------------------------------------------------------ folders & programs
+
+#[tauri::command]
+pub async fn resolve_launch(app: AppHandle, id: String, decision: String) -> Result<(), String> {
+    crate::launcher::resolve(app, id, decision).await
+}
+
+/// Paths typed / clicked by YOU in the browser UI.
+#[tauri::command]
+pub async fn open_path(app: AppHandle, path: String) -> Result<(), String> {
+    let p = crate::launcher::parse_target(&path).ok_or("empty path")?;
+    crate::launcher::open_user_target(&app, p, "").await
+}
+
+#[tauri::command]
+pub async fn reveal_path(path: String) -> Result<(), String> {
+    let p = crate::launcher::parse_target(&path).ok_or("empty path")?;
+    crate::launcher::reveal(&p);
+    Ok(())
+}
