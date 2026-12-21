@@ -301,16 +301,86 @@ function wireAddressBar() {
   });
 }
 
-// ------------------------------------------------------------------ index search panel
+// ------------------------------------------------------------------ index & search panel
+// "This tab" = the page in the current tab + the pages it links to (one level down).
 
-async function openSearch(q) {
+S.scope = 'tab';
+S.tabInfo = null;
+S.crawlStarted = false;
+let tabPoll = null;
+
+async function openSearch(q, scope) {
   await openOverlay('search');
+  S.tabInfo = await invoke('tab_index_info').catch(() => null);
+  S.scope = scope || (S.tabInfo ? 'tab' : 'all');
+  if (!S.tabInfo) S.scope = 'all';
+  S.crawlStarted = false;
   const inp = $('#search-input');
   if (q) inp.value = q;
   inp.focus();
   inp.select();
-  invoke('index_stats').then((s) => { $('#index-count').textContent = `${s.pages.toLocaleString()} pages indexed`; }).catch(() => {});
+  renderScope();
+  clearInterval(tabPoll);
+  tabPoll = setInterval(async () => {
+    if (S.overlay !== 'search') { clearInterval(tabPoll); return; }
+    if (S.scope !== 'tab') return;
+    const before = S.tabInfo && S.tabInfo.linkedIndexed;
+    S.tabInfo = await invoke('tab_index_info').catch(() => S.tabInfo);
+    renderTabIndex();
+    if (S.tabInfo && S.tabInfo.linkedIndexed !== before && $('#search-input').value.trim()) runSearch();
+  }, 2500);
+}
+
+function renderScope() {
+  document.querySelectorAll('#scope-seg button').forEach((b) => b.classList.toggle('on', b.dataset.scope === S.scope));
+  $('#search-input').placeholder = S.scope === 'tab'
+    ? 'Search words in this page and the pages it links to'
+    : 'Search every page you have opened and indexed';
+  renderTabIndex();
   runSearch();
+}
+
+async function renderTabIndex() {
+  const box = $('#tab-index');
+  if (S.scope === 'all') {
+    const s = await invoke('index_stats').catch(() => ({ pages: 0 }));
+    if (S.scope !== 'all') return;
+    box.replaceChildren(h('div', { class: 'ti-stats' }, h('b', { text: s.pages.toLocaleString() }),
+      ' pages in your local index: every page you opened, plus the linked pages you indexed.'));
+    return;
+  }
+  const info = S.tabInfo;
+  if (!info) { box.replaceChildren(h('span', { class: 'muted', text: 'This tab is not showing a web page.' })); return; }
+  const per = (S.settings && S.settings.crawlMaxLinks) || 100;
+  box.replaceChildren(
+    h('div', { class: 'ti-title', text: info.title || info.url }),
+    h('div', { class: 'ti-url', text: info.url }),
+    h('div', { class: 'ti-stats' },
+      info.pageIndexed ? '✓ This page is indexed' : '… this page is being indexed',
+      ' · ', h('b', { text: info.linkedIndexed.toLocaleString() }), ' linked pages indexed'),
+    h('div', { class: 'toolbar-row' },
+      h('button', {
+        class: 'btn primary',
+        text: S.crawlStarted ? 'Index the next batch' : 'Index linked pages (one level down)',
+        onclick: crawlTab,
+      }),
+      h('span', { class: 'muted', text: `Up to ${per} links per press, fetched one at a time with your login. Stops by itself if the server gets slow.` })));
+}
+
+async function crawlTab() {
+  try {
+    await invoke('crawl_tab');
+    S.crawlStarted = true;
+    toast('Indexing linked pages in the background. You can keep working.');
+    renderTabIndex();
+  } catch (e) { fail(e); }
+}
+
+function firstMark(html) {
+  const d = document.createElement('div');
+  d.innerHTML = html || '';
+  const m = d.querySelector('mark');
+  return m ? m.textContent : '';
 }
 
 let searchTimer = null;
@@ -318,25 +388,37 @@ async function runSearch() {
   const q = $('#search-input').value.trim();
   const list = $('#search-results');
   if (!q) {
-    list.replaceChildren(h('p', { class: 'muted', text: 'Every page you open is indexed together with the pages it links to (one level down), including linked PDF, Word and Excel files. Type words to search them.' }));
+    list.replaceChildren(h('p', { class: 'muted', text: S.scope === 'tab'
+      ? 'Type words to find them in this page and in every linked page indexed above (including linked PDF, Word and Excel files).'
+      : 'Type words to search all your indexed pages.' }));
     return;
   }
   const seq = ++S.searchSeq;
-  const hits = await invoke('search_index', { query: q, limit: 80 }).catch(() => []);
+  let hits = [];
+  try { hits = await invoke('search_index', { query: q, limit: 100, scope: S.scope }); } catch (e) { hits = []; }
   if (seq !== S.searchSeq) return;
-  list.replaceChildren(...(hits.length ? hits.map((x) => h('a', {
-    class: 'hit', href: '#',
-    onclick: async (e) => {
-      e.preventDefault();
-      const newTab = e.ctrlKey || e.shiftKey;
-      await closeOverlay();
-      invoke('navigate_input', { input: x.url, newTab }).catch(fail);
+  const tabUrl = S.tabInfo && S.tabInfo.url;
+  list.replaceChildren(...(hits.length ? hits.map((x) => {
+    const here = x.url === tabUrl;
+    return h('a', {
+      class: 'hit', href: '#',
+      onclick: async (e) => {
+        e.preventDefault();
+        const newTab = e.ctrlKey || e.shiftKey;
+        await closeOverlay();
+        if (here && !newTab) invoke('find_in_page', { text: firstMark(x.snippet) || q.split(/\s+/)[0] }).catch(fail);
+        else invoke('navigate_input', { input: x.url, newTab }).catch(fail);
+      },
     },
-  },
-  h('div', { class: 'hit-title', text: x.title || x.url }),
-  h('div', { class: 'hit-url', text: x.url }),
-  h('div', { class: 'hit-snippet', html: x.snippet }),
-  x.depth ? h('div', { class: 'hit-parent', text: `Linked from ${x.parent}` }) : null)) : [h('p', { class: 'muted', text: 'No matches yet.' })]));
+    h('div', { class: 'hit-title' }, x.title || x.url,
+      here ? h('span', { class: 'hit-badge', text: 'in this page: click to jump there' })
+        : x.depth ? h('span', { class: 'hit-badge', text: 'linked page' }) : null),
+    h('div', { class: 'hit-url', text: x.url }),
+    h('div', { class: 'hit-snippet', html: x.snippet }),
+    x.depth && x.parent !== tabUrl ? h('div', { class: 'hit-parent', text: `Linked from ${x.parent}` }) : null);
+  }) : [h('p', { class: 'muted', text: S.scope === 'tab' && S.tabInfo && !S.tabInfo.linkedIndexed
+    ? 'No matches in this page. Press “Index linked pages” to also search the pages it links to.'
+    : 'No matches.' })]));
 }
 
 // ------------------------------------------------------------------ settings panel
@@ -444,7 +526,7 @@ async function renderIndexTab(body) {
   try { pages = (await invoke('index_stats')).pages; } catch (e) { /* ignore */ }
   body.append(
     h('div', { class: 'section-title', text: `${pages.toLocaleString()} pages in your local index` }),
-    h('p', { class: 'note', text: 'When a page finishes loading, its text is indexed and the pages it links to are fetched in the background (same site, using your own sign-in) and indexed too, including linked PDF, Word, Excel and CSV files. Nothing leaves your computer.' }),
+    h('p', { class: 'note', text: 'Every page you open is indexed automatically. To also index the pages a page links to (one level down, including linked PDF, Word, Excel and CSV files), open it and press 🔍 → “Index linked pages”. Nothing leaves your computer.' }),
     h('div', { class: 'toolbar-row' },
       h('button', { class: 'btn primary', text: 'Search the index', onclick: () => openSearch() }),
       h('button', {
@@ -476,11 +558,11 @@ const SETTINGS_FORM = [
   ]],
   ['Indexing', [
     ['indexingEnabled', 'bool', 'Index pages I visit'],
-    ['crawlOneLevel', 'bool', 'Also index pages they link to (one level down)'],
+    ['autoCrawl', 'bool', 'Automatically index linked pages of every page', 'Off = only when you press “Index linked pages” (🔍). Automatic adds load on intranet servers.'],
     ['indexDocuments', 'bool', 'Index linked PDF / Word / Excel / CSV files'],
     ['crawlCrossOrigin', 'bool', 'Follow links to other sites too (fetched without your cookies)'],
-    ['crawlMaxLinks', 'number', 'Max linked pages per page'],
-    ['crawlRefreshHours', 'number', 'Re-crawl a linked page after (hours)'],
+    ['crawlMaxLinks', 'number', 'Linked pages per indexing run'],
+    ['crawlRefreshHours', 'number', 'Re-index a linked page after (hours)'],
     ['crawlSkipPatterns', 'list', 'Never follow links containing', 'Protects against links that do something (logout, delete…).'],
     ['indexExcludeHosts', 'list', 'Never index these hosts'],
   ]],
@@ -542,7 +624,7 @@ async function renderSettingsForm(body) {
 function renderHelp(body) {
   const keys = [
     ['Ctrl+T', 'New tab'], ['Ctrl+W', 'Close tab'], ['Ctrl+Tab / Ctrl+Shift+Tab', 'Next / previous tab'],
-    ['Ctrl+L', 'Address bar'], ['Ctrl+K (Ctrl+E inside pages)', 'Search your indexed pages'],
+    ['Ctrl+L', 'Address bar'], ['Ctrl+K (Ctrl+E inside pages)', 'Index & search this tab'],
     ['Ctrl+D', 'Add page to favourites'], ['Alt+1 … Alt+9', 'Open favourite 1–9'],
     ['Alt+Enter in address bar', 'Open in new tab'], ['Ctrl+F', 'Find in page'], ['Ctrl + / Ctrl − / Ctrl+0', 'Zoom'],
     ['F5', 'Reload'], ['Alt+← / Alt+→', 'Back / forward'], ['F12', 'Developer tools'], ['Middle-click / Ctrl+click', 'Open link in background tab'],
@@ -667,6 +749,10 @@ async function init() {
   document.querySelectorAll('#settings-nav button').forEach((b) => b.addEventListener('click', () => openSettings(b.dataset.tab)));
   document.querySelectorAll('[data-close]').forEach((b) => b.addEventListener('click', () => closeOverlay(true)));
   $('#search-input').addEventListener('input', () => { clearTimeout(searchTimer); searchTimer = setTimeout(runSearch, 80); });
+  document.querySelectorAll('#scope-seg button').forEach((b) => b.addEventListener('click', () => {
+    if (b.dataset.scope === 'tab' && !S.tabInfo) { toast('This tab is not showing a web page.'); return; }
+    S.scope = b.dataset.scope; renderScope(); $('#search-input').focus();
+  }));
   wireAddressBar();
 
   await listen('tabs', (e) => { S.tabs = e.payload.tabs; S.active = e.payload.active; renderTabs(); });

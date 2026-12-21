@@ -38,6 +38,10 @@ pub struct AppState {
     pub docs: Mutex<HashMap<String, DocEntry>>,
     pub downloads: Mutex<HashMap<String, PendingDownload>>,
     pub crawl_inflight: Mutex<HashMap<String, Instant>>,
+    /// last automatic crawl per host (one at a time, so slow servers aren't flooded)
+    pub crawl_hosts: Mutex<HashMap<String, Instant>>,
+    /// what the View / Save / Open attachment buttons asked for
+    pub download_intents: Mutex<Vec<crate::content::DownloadIntent>>,
     pub autosubmits: Mutex<HashMap<String, Vec<Instant>>>,
     pub content_tab_opens: Mutex<Vec<Instant>>,
     pub last_session: Mutex<String>,
@@ -91,6 +95,8 @@ pub fn init(app: &AppHandle) -> Result<(), String> {
         docs: Mutex::new(HashMap::new()),
         downloads: Mutex::new(HashMap::new()),
         crawl_inflight: Mutex::new(HashMap::new()),
+        crawl_hosts: Mutex::new(HashMap::new()),
+        download_intents: Mutex::new(Vec::new()),
         autosubmits: Mutex::new(HashMap::new()),
         content_tab_opens: Mutex::new(Vec::new()),
         last_session: Mutex::new(String::new()),

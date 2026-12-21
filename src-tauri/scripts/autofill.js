@@ -32,7 +32,7 @@
     if (L.usernameSelector) return q(L.usernameSelector);
     var scope = (pw && pw.form) || document;
     var c = Array.prototype.filter.call(
-      scope.querySelectorAll('input[type=email],input[type=text],input[type=tel],input:not([type])'),
+      scope.querySelectorAll('input[type=email],input[type=text],input[type=tel],input[type=number],input:not([type])'),
       visible);
     if (pw) {
       // the last text field before the password field

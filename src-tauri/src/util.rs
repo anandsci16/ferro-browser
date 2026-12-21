@@ -49,6 +49,38 @@ pub fn host_matches(patterns: &[String], host: &str) -> bool {
     !host.is_empty() && patterns.iter().any(|p| glob_match(p, host))
 }
 
+/// Intranet = listed in trusted hosts, a single-label name (`vma`, `intranet`),
+/// a private / loopback IP, or a typical internal suffix (.local, .corp, ...).
+pub fn is_intranet_host(host: &str, trusted: &[String]) -> bool {
+    let h = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    if h.is_empty() {
+        return false;
+    }
+    if host_matches(trusted, &h) {
+        return true;
+    }
+    if let Ok(ip) = h.parse::<std::net::Ipv4Addr>() {
+        return ip.is_private() || ip.is_loopback() || ip.is_link_local();
+    }
+    if h.starts_with('[') || h.contains(':') {
+        return h == "[::1]" || h == "::1";
+    }
+    if !h.contains('.') {
+        return true;
+    }
+    [
+        ".local",
+        ".lan",
+        ".corp",
+        ".internal",
+        ".intranet",
+        ".home.arpa",
+        ".localdomain",
+    ]
+    .iter()
+    .any(|suffix| h.ends_with(suffix))
+}
+
 pub fn same_origin(a: &Url, b: &Url) -> bool {
     a.scheme() == b.scheme()
         && a.host_str() == b.host_str()
@@ -225,6 +257,18 @@ mod tests {
         assert!(glob_match("intranet", "INTRANET"));
         assert!(glob_match("10.20.*", "10.20.1.5"));
         assert!(!glob_match("", "x"));
+    }
+
+    #[test]
+    fn intranet() {
+        let t: Vec<String> = vec!["portal.example.com".into()];
+        assert!(is_intranet_host("vma", &t));
+        assert!(is_intranet_host("10.1.2.3", &t));
+        assert!(is_intranet_host("192.168.0.9", &t));
+        assert!(is_intranet_host("wiki.corp", &t));
+        assert!(is_intranet_host("portal.example.com", &t));
+        assert!(!is_intranet_host("google.com", &t));
+        assert!(!is_intranet_host("8.8.8.8", &t));
     }
 
     #[test]

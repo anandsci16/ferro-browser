@@ -7,7 +7,8 @@
 
 use crate::state::AppState;
 use crate::util::{
-    host_matches, is_app_url, is_http, looks_like_url_host, short_id, url_encode, warm_key,
+    host_matches, is_app_url, is_http, is_intranet_host, looks_like_url_host, short_id, url_encode,
+    warm_key,
 };
 use serde::Serialize;
 use std::time::Duration;
@@ -39,6 +40,8 @@ pub struct WarmEntry {
     pub label: String,
     pub title: String,
     pub favicon: Option<String>,
+    /// when the hidden copy last finished loading (None = still loading)
+    pub loaded_at: Option<std::time::Instant>,
 }
 
 #[derive(Default)]
@@ -457,12 +460,13 @@ fn adopt_warm(app: &AppHandle, url: &str, new_tab: bool) -> bool {
                     entry.title.clone()
                 },
                 favicon: entry.favicon.clone(),
-                loading: false,
+                loading: entry.loaded_at.is_none(),
             },
         );
         b.active = Some(id);
         (entry, replaced)
     };
+    warm_opened_toast(app, adopted.loaded_at);
     if let Some(old) = replaced {
         if let Some(wv) = app.get_webview(&old) {
             let _ = wv.close();
@@ -473,19 +477,112 @@ fn adopt_warm(app: &AppHandle, url: &str, new_tab: bool) -> bool {
     focus_label(app, &adopted.label);
     app.state::<AppState>().history.record_visit(&adopted.url);
     // Pre-load a fresh copy for next time.
-    let app2 = app.clone();
-    tauri::async_runtime::spawn(async move {
-        tokio::time::sleep(Duration::from_secs(20)).await;
-        ensure_warm(&app2).await;
-    });
+    schedule_rewarm(app);
     true
 }
 
+fn warm_opened_toast(app: &AppHandle, loaded_at: Option<std::time::Instant>) {
+    let msg = match loaded_at {
+        Some(t) => {
+            let mins = t.elapsed().as_secs() / 60;
+            if mins == 0 {
+                "⚡ Opened instantly from the pre-loaded copy (under a minute old). F5 = reload."
+                    .to_string()
+            } else {
+                format!(
+                    "⚡ Opened instantly from the pre-loaded copy ({mins} min old). F5 = reload."
+                )
+            }
+        }
+        None => "⚡ This page was already loading in the background.".to_string(),
+    };
+    let _ = app.emit_to(
+        UI_LABEL,
+        "toast",
+        serde_json::json!({ "message": msg, "path": null }),
+    );
+}
+
+fn schedule_rewarm(app: &AppHandle) {
+    let app2 = app.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(45)).await;
+        ensure_warm(&app2).await;
+    });
+}
+
+/// A link INSIDE a page points at a page we have pre-loaded: show the pre-loaded copy
+/// in this tab instead of loading it again. Called (synchronously) from on_navigation.
+fn should_swap_warm(app: &AppHandle, label: &str, url: &Url) -> bool {
+    if !matches!(url.scheme(), "http" | "https") {
+        return false;
+    }
+    let key = warm_key(url.as_str());
+    let st = app.state::<AppState>();
+    let b = st.browser.lock();
+    let Some(tab) = b.tabs.iter().find(|t| t.label == label) else {
+        return false; // warm webviews themselves, or a tab still being created
+    };
+    if tab.url.is_empty() || warm_key(&tab.url) == key {
+        return false; // first load of a new tab, or a reload of the same page
+    }
+    b.warm.iter().any(|w| w.key == key && w.loaded_at.is_some())
+}
+
+/// Put the pre-loaded webview for `url` into the tab that was showing `label`.
+fn swap_warm_into(app: &AppHandle, label: &str, url: &str) {
+    let key = warm_key(url);
+    let swapped = {
+        let st = app.state::<AppState>();
+        let mut b = st.browser.lock();
+        let Some(pos) = b.warm.iter().position(|w| w.key == key) else {
+            return;
+        };
+        if !b.tabs.iter().any(|t| t.label == label) {
+            return;
+        }
+        let entry = b.warm.remove(pos);
+        if let Some(tab) = b.tabs.iter_mut().find(|t| t.label == label) {
+            tab.label = entry.label.clone();
+            tab.url = entry.url.clone();
+            tab.title = if entry.title.is_empty() {
+                entry.url.clone()
+            } else {
+                entry.title.clone()
+            };
+            tab.favicon = entry.favicon.clone();
+            tab.loading = false;
+        }
+        entry
+    };
+    if let Some(old) = app.get_webview(label) {
+        let _ = old.close();
+    }
+    layout(app);
+    emit_tabs(app);
+    focus_label(app, &swapped.label);
+    warm_opened_toast(app, swapped.loaded_at);
+    app.state::<AppState>().history.record_visit(&swapped.url);
+    schedule_rewarm(app);
+}
+
+/// Which pages to keep pre-loaded:
+///   1. favourites marked ⚡ (always, even if also open in a tab)
+///   2. intranet pages you open often — slow ones (≥ 3 s) first, also when open in a tab
+/// Never pages whose address looks like an action (logout, delete, ...).
 fn warm_targets(app: &AppHandle) -> Vec<String> {
     let st = app.state::<AppState>();
-    let (count, trusted) = {
+    let (count, trusted, skip) = {
         let s = st.settings.read();
-        (s.warm_tab_count as usize, s.trusted_hosts.clone())
+        (
+            s.warm_tab_count as usize,
+            s.trusted_hosts.clone(),
+            s.crawl_skip_patterns
+                .iter()
+                .map(|p| p.trim().to_ascii_lowercase())
+                .filter(|p| !p.is_empty())
+                .collect::<Vec<_>>(),
+        )
     };
     if count == 0 {
         return vec![];
@@ -498,24 +595,35 @@ fn warm_targets(app: &AppHandle) -> Vec<String> {
         .map(|t| warm_key(&t.url))
         .collect();
     let mut out: Vec<String> = Vec::new();
-    let push = |u: String, out: &mut Vec<String>| {
+    let push = |u: String, out: &mut Vec<String>, skip_if_open: bool| {
         let k = warm_key(&u);
-        if is_http(&u) && !open.contains(&k) && !out.iter().any(|x| warm_key(x) == k) {
+        if is_http(&u)
+            && !(skip_if_open && open.contains(&k))
+            && !out.iter().any(|x| warm_key(x) == k)
+        {
             out.push(u);
         }
     };
-    // 1) favourites marked "keep warm"
     for f in st.favorites.read().iter().filter(|f| f.warm) {
-        push(f.target.clone(), &mut out);
+        push(f.target.clone(), &mut out, false);
     }
-    // 2) your most-used intranet pages
-    for h in st.history.top_sites(40) {
+    let mut frequent: Vec<_> = st
+        .history
+        .top_sites(60)
+        .into_iter()
+        .filter(|h| h.visits >= 2 && is_intranet_host(&h.host, &trusted))
+        .filter(|h| {
+            let lower = h.url.to_ascii_lowercase();
+            !skip.iter().any(|p| lower.contains(p.as_str())) && !lower.contains("login")
+        })
+        .collect();
+    frequent.sort_by_key(|h| if h.load_ms >= 3000 { 0 } else { 1 }); // stable: keeps frecency order
+    for h in frequent {
         if out.len() >= count {
             break;
         }
-        if host_matches(&trusted, &h.host) {
-            push(h.url, &mut out);
-        }
+        let slow = h.load_ms >= 3000;
+        push(h.url, &mut out, !slow);
     }
     out.truncate(count);
     out
@@ -563,6 +671,7 @@ pub async fn ensure_warm(app: &AppHandle) {
                     label,
                     title: String::new(),
                     favicon: None,
+                    loaded_at: None,
                 });
             }
             Err(e) => eprintln!("warm page {url} failed: {e}"),
@@ -607,6 +716,11 @@ pub fn start_warm_loop(app: AppHandle) {
 // ------------------------------------------------------------------ hooks
 
 fn allow_navigation(app: &AppHandle, label: &str, url: &Url) -> bool {
+    if should_swap_warm(app, label, url) {
+        let (app, label, url) = (app.clone(), label.to_string(), url.to_string());
+        tauri::async_runtime::spawn(async move { swap_warm_into(&app, &label, &url) });
+        return false;
+    }
     if url.scheme() == "file" {
         // A page tried to navigate to a local / network path: route it through the
         // launcher (asks you unless the page's host is trusted).
@@ -636,7 +750,16 @@ fn on_page_load(app: &AppHandle, wv: Webview, payload: PageLoadPayload<'_>) {
                 t.loading = !finished;
                 true
             }
-            None => false,
+            None => {
+                if let Some(w) = b.warm.iter_mut().find(|w| w.label == label) {
+                    w.loaded_at = if finished {
+                        Some(std::time::Instant::now())
+                    } else {
+                        w.loaded_at
+                    };
+                }
+                false
+            }
         }
     };
     if is_tab {

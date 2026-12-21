@@ -35,7 +35,10 @@ pub struct Settings {
 
     // Indexing
     pub indexing_enabled: bool,
-    pub crawl_one_level: bool,
+    /// Index the linked pages (one level down) of EVERY page automatically.
+    /// Off by default: the Index button does it on demand for the current tab,
+    /// which keeps load off slow intranet servers.
+    pub auto_crawl: bool,
     pub crawl_cross_origin: bool,
     pub crawl_max_links: u32,
     pub crawl_refresh_hours: u32,
@@ -74,9 +77,9 @@ impl Default for Settings {
             disk_cache_mb: 1024,
             gpu_flags: true,
             indexing_enabled: true,
-            crawl_one_level: true,
+            auto_crawl: false,
             crawl_cross_origin: false,
-            crawl_max_links: 60,
+            crawl_max_links: 100,
             crawl_refresh_hours: 12,
             crawl_skip_patterns: vec![
                 "logout".into(),

@@ -3,14 +3,15 @@
 //!
 //! * Passwords live in the OS credential store (Windows Credential Manager), never in JSON.
 //! * A login is only filled when the tab's *real* URL has exactly the saved origin and is
-//!   https, or http on a trusted intranet host.
+//!   https, or http on an intranet host (single-label names like `vma`, private IPs,
+//!   trusted hosts). Any page of that site counts; the saved path only breaks ties.
 //! * Auto-submit is rate-limited so a wrong password can't cause a login loop.
 //! * For Windows single sign-on (NTLM/Kerberos) intranet sites, add the hosts to
 //!   Settings -> "Windows single sign-on hosts" instead: WebView2 then logs in silently.
 
 use crate::settings::SavedLogin;
 use crate::state::AppState;
-use crate::util::{host_matches, origin_string, same_origin, short_id};
+use crate::util::{host_matches, is_intranet_host, origin_string, same_origin, short_id};
 use serde::{Deserialize, Serialize};
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager, Url, Webview};
@@ -36,6 +37,7 @@ pub fn delete_password(id: &str) {
     }
 }
 
+/// Same site (scheme + host + port) and a connection we are willing to put a password on.
 pub fn login_matches(login: &SavedLogin, url: &Url, trusted: &[String]) -> bool {
     let Ok(prefix) = Url::parse(login.url_prefix.trim()) else {
         return false;
@@ -43,12 +45,19 @@ pub fn login_matches(login: &SavedLogin, url: &Url, trusted: &[String]) -> bool 
     if !same_origin(&prefix, url) {
         return false;
     }
-    let secure = url.scheme() == "https"
+    url.scheme() == "https"
         || url
             .host_str()
-            .map(|h| host_matches(trusted, h))
-            .unwrap_or(false);
-    secure && url.path().starts_with(prefix.path().trim_end_matches('/'))
+            .map(|h| is_intranet_host(h, trusted))
+            .unwrap_or(false)
+}
+
+/// Prefer the saved login whose path matches this page best.
+fn path_score(login: &SavedLogin, url: &Url) -> usize {
+    match Url::parse(login.url_prefix.trim()) {
+        Ok(p) if url.path().starts_with(p.path().trim_end_matches('/')) => 1000 + p.path().len(),
+        _ => 0,
+    }
 }
 
 fn allow_autosubmit(app: &AppHandle, id: &str) -> bool {
@@ -75,8 +84,7 @@ pub fn on_page_finished(app: &AppHandle, wv: &Webview, url: &Url) {
         .read()
         .iter()
         .filter(|l| login_matches(l, url, &trusted))
-        // most specific prefix wins
-        .max_by_key(|l| l.url_prefix.len())
+        .max_by_key(|l| path_score(l, url))
         .cloned();
     let Some(login) = login else {
         return;
@@ -156,7 +164,7 @@ pub async fn offer(app: AppHandle, url: Url, offer: LoginOffer) {
     if !enabled || host_matches(&never, &host) {
         return;
     }
-    if url.scheme() != "https" && !host_matches(&trusted, &host) {
+    if url.scheme() != "https" && !is_intranet_host(&host, &trusted) {
         return; // don't offer to store passwords typed into plain-http internet sites
     }
     // Already saved with the same password?

@@ -15,6 +15,8 @@ pub struct HistoryItem {
     pub host: String,
     pub visits: i64,
     pub last_visit: i64,
+    /// Smoothed page load time in ms (0 = unknown). Slow pages get pre-loaded first.
+    pub load_ms: i64,
 }
 
 pub struct History {
@@ -42,6 +44,11 @@ impl History {
                 indexed_at INTEGER NOT NULL DEFAULT 0);",
         )
         .map_err(|e| e.to_string())?;
+        // added in v0.2; fails harmlessly when the column already exists
+        let _ = conn.execute(
+            "ALTER TABLE history ADD COLUMN load_ms INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
         Ok(Self {
             conn: Mutex::new(conn),
         })
@@ -81,6 +88,7 @@ impl History {
                 host: r.get(2)?,
                 visits: r.get(3)?,
                 last_visit: r.get(4)?,
+                load_ms: r.get(5)?,
             })
         });
         match mapped {
@@ -93,7 +101,7 @@ impl History {
     pub fn top_sites(&self, limit: usize) -> Vec<HistoryItem> {
         let now = now_secs();
         self.rows(
-            "SELECT url, title, host, visits, last_visit FROM history
+            "SELECT url, title, host, visits, last_visit, load_ms FROM history
              ORDER BY (visits * 1.0) / (1.0 + ((?1 - last_visit) / 86400.0)) DESC
              LIMIT ?2",
             &[&now as &dyn rusqlite::ToSql, &(limit as i64)],
@@ -107,11 +115,23 @@ impl History {
             .replace('_', "\\_");
         let like = format!("%{escaped}%");
         self.rows(
-            "SELECT url, title, host, visits, last_visit FROM history
+            "SELECT url, title, host, visits, last_visit, load_ms FROM history
              WHERE url LIKE ?1 ESCAPE '\\' OR title LIKE ?1 ESCAPE '\\'
              ORDER BY visits DESC, last_visit DESC LIMIT ?2",
             &[&like as &dyn rusqlite::ToSql, &(limit as i64)],
         )
+    }
+
+    /// Remember how long a page takes to load (exponential moving average).
+    pub fn set_load_ms(&self, url: &str, ms: i64) {
+        if ms <= 0 {
+            return;
+        }
+        let _ = self.conn.lock().execute(
+            "UPDATE history SET load_ms = CASE WHEN load_ms = 0 THEN ?2 ELSE (load_ms * 2 + ?2) / 3 END
+             WHERE url = ?1",
+            params![url, ms],
+        );
     }
 
     pub fn known_host(&self, host: &str) -> bool {

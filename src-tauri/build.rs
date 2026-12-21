@@ -33,6 +33,9 @@ const COMMANDS: &[&str] = &[
     "reveal_path",
     "get_top_sites",
     "clear_history",
+    "tab_index_info",
+    "crawl_tab",
+    "find_in_page",
     // called from inside web pages by the injected content script
     "ingest_page",
     "ingest_child",
@@ -40,6 +43,7 @@ const COMMANDS: &[&str] = &[
     "content_shortcut",
     "request_open_path",
     "offer_save_login",
+    "download_intent",
 ];
 
 fn main() {

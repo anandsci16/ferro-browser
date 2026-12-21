@@ -176,7 +176,7 @@ pub async fn suggest(app: AppHandle, query: String) -> Result<Suggestions, Strin
             .cloned()
             .collect();
         let history = st.history.search(&q, 6);
-        let index = st.indexer.search(&q, 10).unwrap_or_default();
+        let index = st.indexer.search(&q, 10, None).unwrap_or_default();
         Ok(Suggestions {
             favorites,
             history,
@@ -187,20 +187,99 @@ pub async fn suggest(app: AppHandle, query: String) -> Result<Suggestions, Strin
     .map_err(err)?
 }
 
+/// The active tab's address without #fragment (what the index stores), if it's a web page.
+fn active_page_url(app: &AppHandle) -> Option<(String, String)> {
+    let tab = app
+        .state::<AppState>()
+        .browser
+        .lock()
+        .active_tab()
+        .cloned()?;
+    if !is_http(&tab.url) {
+        return None;
+    }
+    Some((crate::util::normalize_url(&tab.url)?, tab.title))
+}
+
+/// scope: "tab" = only the current tab's page and the pages it links to; otherwise everything.
 #[tauri::command]
 pub async fn search_index(
     app: AppHandle,
     query: String,
     limit: Option<usize>,
+    scope: Option<String>,
 ) -> Result<Vec<Hit>, String> {
+    let scope_url = match scope.as_deref() {
+        Some("tab") => Some(
+            active_page_url(&app)
+                .map(|(u, _)| u)
+                .ok_or("The current tab is not a web page.")?,
+        ),
+        _ => None,
+    };
     let app2 = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        app2.state::<AppState>()
-            .indexer
-            .search(&query, limit.unwrap_or(50).min(500))
+        app2.state::<AppState>().indexer.search(
+            &query,
+            limit.unwrap_or(50).min(500),
+            scope_url.as_deref(),
+        )
     })
     .await
     .map_err(err)?
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TabIndexInfo {
+    pub url: String,
+    pub title: String,
+    pub page_indexed: bool,
+    pub linked_indexed: u64,
+}
+
+/// What the index holds for the current tab (shown in the Index panel).
+#[tauri::command]
+pub async fn tab_index_info(app: AppHandle) -> Result<Option<TabIndexInfo>, String> {
+    let Some((url, title)) = active_page_url(&app) else {
+        return Ok(None);
+    };
+    let (page_indexed, linked_indexed) = app.state::<AppState>().indexer.tab_stats(&url);
+    Ok(Some(TabIndexInfo {
+        url,
+        title,
+        page_indexed,
+        linked_indexed,
+    }))
+}
+
+/// "Index linked pages" button: the page in the current tab indexes itself and fetches
+/// the next batch of its links (one level down), one at a time, with your login.
+#[tauri::command]
+pub async fn crawl_tab(app: AppHandle) -> Result<(), String> {
+    if active_page_url(&app).is_none() {
+        return Err("Open a web page in this tab first.".into());
+    }
+    let wv = browser::active_webview(&app).ok_or("no tab")?;
+    wv.eval("window.__ferroCrawl ? window.__ferroCrawl() : 0")
+        .map_err(err)
+}
+
+/// Jump to (and select) text inside the current tab, like Ctrl+F.
+#[tauri::command]
+pub async fn find_in_page(app: AppHandle, text: String) -> Result<(), String> {
+    let text = text.trim();
+    if text.is_empty() || text.len() > 300 {
+        return Ok(());
+    }
+    let wv = browser::active_webview(&app).ok_or("no tab")?;
+    let js = format!(
+        "window.find({},false,false,true,false,false,false)",
+        serde_json::to_string(text).map_err(err)?
+    );
+    wv.eval(js).map_err(err)?;
+    let _ = wv.set_focus();
+    Ok(())
 }
 
 #[derive(Serialize)]

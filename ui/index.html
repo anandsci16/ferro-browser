@@ -25,7 +25,7 @@
                placeholder="Search your pages, or type a URL, intranet name, \\server\share, C:\folder or a favourite keyword">
       </div>
       <button id="btn-star" class="icon" data-icon="star" title="Add to favourites (Ctrl+D)"></button>
-      <button id="btn-search" class="icon" data-icon="search" title="Search indexed pages (Ctrl+K)"></button>
+      <button id="btn-search" class="icon" data-icon="search" title="Index &amp; search this tab (Ctrl+K)"></button>
       <button id="btn-menu" class="icon" data-icon="gear" title="Favourites, auto-login & settings"></button>
     </div>
 
@@ -41,15 +41,19 @@
       <div id="suggest-list"></div>
     </section>
 
-    <!-- full-text search of the local index -->
+    <!-- index & search: this tab (page + its linked pages) or everything -->
     <section class="panel" data-panel="search" hidden>
       <div class="panel-head">
-        <h1>Search your pages</h1>
-        <span id="index-count" class="muted"></span>
+        <h1>Index &amp; search</h1>
+        <div class="seg" id="scope-seg">
+          <button data-scope="tab">This tab</button>
+          <button data-scope="all">All pages</button>
+        </div>
         <button class="close" data-close title="Close (Esc)">×</button>
       </div>
+      <div id="tab-index" class="card"></div>
       <input id="search-input" class="big-input" spellcheck="false" autocomplete="off"
-             placeholder="Words from any page you opened, or from the pages they link to">
+             placeholder="Search words in this page and the pages it links to">
       <div id="search-results"></div>
     </section>
 

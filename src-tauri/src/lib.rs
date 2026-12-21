@@ -64,6 +64,9 @@ pub fn run() {
             commands::reveal_path,
             commands::get_top_sites,
             commands::clear_history,
+            commands::tab_index_info,
+            commands::crawl_tab,
+            commands::find_in_page,
             // called from web pages (see capabilities/content-remote.json)
             content::ingest_page,
             content::ingest_child,
@@ -71,6 +74,7 @@ pub fn run() {
             content::content_shortcut,
             content::request_open_path,
             content::offer_save_login,
+            content::download_intent,
         ])
         .setup(|app| {
             let handle = app.handle().clone();

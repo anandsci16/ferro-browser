@@ -73,6 +73,9 @@ pub struct PageReport {
     pub text: String,
     #[serde(default)]
     pub links: Vec<LinkInfo>,
+    /// true when you pressed "Index linked pages" (crawl now, ignore the host cool-down)
+    #[serde(default)]
+    pub force: bool,
 }
 
 #[derive(Debug, Default, Serialize)]
@@ -80,7 +83,12 @@ pub struct PageReport {
 pub struct CrawlPlan {
     /// Same-site links the page should fetch (with its own cookies / Windows sign-in).
     pub fetch: Vec<String>,
+    /// Links still waiting to be indexed after this batch (press the button again).
+    pub remaining: usize,
 }
+
+/// One automatic crawl per host at a time, so a slow intranet server is never flooded.
+const HOST_COOLDOWN: Duration = Duration::from_secs(120);
 
 fn skip_link(u: &Url, s: &Settings) -> bool {
     let ext = ext_of(u.path());
@@ -133,22 +141,30 @@ pub async fn ingest_page(
     })?;
     st.history.mark_indexed(&url_s, "", 0);
 
-    if !s.crawl_one_level {
+    if !(page.force || s.auto_crawl) {
         return Ok(CrawlPlan::default());
     }
+    if !page.force {
+        let mut hosts = st.crawl_hosts.lock();
+        if hosts
+            .get(&host)
+            .is_some_and(|t| t.elapsed() < HOST_COOLDOWN)
+        {
+            return Ok(CrawlPlan::default());
+        }
+        hosts.insert(host.clone(), Instant::now());
+    }
     let max_age = s.crawl_refresh_hours.max(1) as i64 * 3600;
-    let limit = s.crawl_max_links as usize;
+    let limit = s.crawl_max_links.max(1) as usize;
     let mut same = Vec::new();
     let mut cross = Vec::new();
+    let mut remaining = 0usize;
     let mut seen = HashSet::new();
     {
         let now = Instant::now();
         let mut inflight = st.crawl_inflight.lock();
         inflight.retain(|_, t| now.duration_since(*t) < Duration::from_secs(300));
-        for l in page.links.iter().take(1000) {
-            if same.len() + cross.len() >= limit {
-                break;
-            }
+        for l in page.links.iter().take(25_000) {
             let Ok(mut lu) = Url::parse(&l.url) else {
                 continue;
             };
@@ -160,11 +176,20 @@ pub async fn ingest_page(
             if ls == url_s || !seen.insert(ls.clone()) || inflight.contains_key(&ls) {
                 continue;
             }
+            let same_site = same_origin(&lu, &url);
+            // Same report with other parameters (e.g. ?expandall=yes&viewby=...) is just
+            // another copy of this heavy page: never crawl those.
+            if same_site && lu.path() == url.path() {
+                continue;
+            }
+            if !same_site && !s.crawl_cross_origin {
+                continue;
+            }
             if skip_link(&lu, &s) || st.history.indexed_within(&ls, max_age) {
                 continue;
             }
-            let same_site = same_origin(&lu, &url);
-            if !same_site && !s.crawl_cross_origin {
+            if same.len() + cross.len() >= limit {
+                remaining += 1;
                 continue;
             }
             inflight.insert(ls.clone(), now);
@@ -180,7 +205,10 @@ pub async fn ingest_page(
         let parent = url_s.clone();
         tauri::async_runtime::spawn(async move { crawl_remote(app2, parent, cross).await });
     }
-    Ok(CrawlPlan { fetch: same })
+    Ok(CrawlPlan {
+        fetch: same,
+        remaining,
+    })
 }
 
 #[derive(Debug, Deserialize)]
@@ -276,7 +304,7 @@ pub async fn ingest_child(
 /// Links to *other* sites are fetched by Rust (no cookies) when enabled in settings.
 async fn crawl_remote(app: AppHandle, parent: String, urls: Vec<String>) {
     let client = app.state::<AppState>().http.clone();
-    let sem = Arc::new(Semaphore::new(4));
+    let sem = Arc::new(Semaphore::new(2));
     let mut handles = Vec::new();
     for u in urls {
         let Ok(permit) = sem.clone().acquire_owned().await else {
@@ -342,6 +370,9 @@ pub struct TabMeta {
     #[serde(default)]
     pub title: String,
     pub favicon: Option<String>,
+    /// How long the page took to load (sent once per page load).
+    #[serde(default)]
+    pub load_ms: Option<f64>,
 }
 
 #[tauri::command]
@@ -375,6 +406,14 @@ pub async fn tab_meta(app: AppHandle, webview: Webview, meta: TabMeta) -> Result
         crate::browser::emit_tabs(&app);
         if !is_app_url(&url) {
             st.history.set_title(&url, &title);
+        }
+    }
+    if let Some(ms) = meta
+        .load_ms
+        .filter(|m| m.is_finite() && *m > 0.0 && *m < 600_000.0)
+    {
+        if !is_app_url(&url) {
+            st.history.set_load_ms(&url, ms as i64);
         }
     }
     Ok(())
@@ -453,6 +492,47 @@ pub async fn content_shortcut(
         }
         _ => {}
     }
+    Ok(())
+}
+
+// ------------------------------------------------------------------ attachment buttons
+
+pub struct DownloadIntent {
+    pub url: String,
+    pub label: String,
+    pub intent: String,
+    pub at: Instant,
+}
+
+/// The View / Save / Open buttons next to an attachment: remember what to do with the
+/// download that the page starts next. The download itself is done by WebView2 so your
+/// login cookies apply. "open" never auto-opens program files (see downloads.rs).
+#[tauri::command]
+pub async fn download_intent(
+    app: AppHandle,
+    webview: Webview,
+    url: String,
+    intent: String,
+) -> Result<(), String> {
+    if !matches!(intent.as_str(), "view" | "save" | "open") {
+        return Err("unknown action".into());
+    }
+    let u = Url::parse(&url).map_err(|e| e.to_string())?;
+    if !matches!(u.scheme(), "http" | "https") {
+        return Err("only web links".into());
+    }
+    let st = app.state::<AppState>();
+    let mut intents = st.download_intents.lock();
+    intents.retain(|i| i.at.elapsed() < Duration::from_secs(60));
+    if intents.len() >= 50 {
+        intents.remove(0);
+    }
+    intents.push(DownloadIntent {
+        url: u.to_string(),
+        label: webview.label().to_string(),
+        intent,
+        at: Instant::now(),
+    });
     Ok(())
 }
 

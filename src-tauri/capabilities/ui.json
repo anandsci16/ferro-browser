@@ -2,7 +2,9 @@
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "browser-ui",
   "description": "The browser chrome (tab strip, address bar, panels). Only our own bundled UI page runs here.",
-  "webviews": ["ui"],
+  "webviews": [
+    "ui"
+  ],
   "permissions": [
     "core:default",
     "allow-get-state",
@@ -32,6 +34,9 @@
     "allow-open-path",
     "allow-reveal-path",
     "allow-get-top-sites",
-    "allow-clear-history"
+    "allow-clear-history",
+    "allow-tab-index-info",
+    "allow-crawl-tab",
+    "allow-find-in-page"
   ]
 }

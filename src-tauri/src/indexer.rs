@@ -6,10 +6,10 @@ use parking_lot::Mutex;
 use serde::Serialize;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use tantivy::collector::TopDocs;
+use tantivy::collector::{Count, TopDocs};
 use tantivy::directory::MmapDirectory;
-use tantivy::query::{BooleanQuery, Occur, Query, QueryParser};
-use tantivy::schema::{Field, Schema, Value, STORED, STRING, TEXT};
+use tantivy::query::{BooleanQuery, Occur, Query, QueryParser, TermQuery};
+use tantivy::schema::{Field, IndexRecordOption, Schema, Value, STORED, STRING, TEXT};
 use tantivy::snippet::{Snippet, SnippetGenerator};
 use tantivy::{doc, Index, IndexReader, IndexWriter, ReloadPolicy, TantivyDocument, Term};
 
@@ -66,7 +66,8 @@ fn build_schema() -> (Schema, Fields) {
     let body = b.add_text_field("body", TEXT | STORED);
     let host = b.add_text_field("host", STRING | STORED);
     let depth = b.add_u64_field("depth", STORED);
-    let parent = b.add_text_field("parent", STORED);
+    // indexed so "search this tab" can filter on page + its linked pages
+    let parent = b.add_text_field("parent", STRING | STORED);
     let indexed_at = b.add_i64_field("indexed_at", STORED);
     (
         b.build(),
@@ -168,8 +169,41 @@ impl Indexer {
         self.reader.searcher().num_docs()
     }
 
+    fn term(&self, field: Field, value: &str) -> Box<dyn Query> {
+        Box::new(TermQuery::new(
+            Term::from_field_text(field, value),
+            IndexRecordOption::Basic,
+        ))
+    }
+
+    /// The page itself plus every page indexed as linked from it.
+    fn tab_scope(&self, url: &str) -> Box<dyn Query> {
+        Box::new(BooleanQuery::new(vec![
+            (Occur::Should, self.term(self.f.url, url)),
+            (Occur::Should, self.term(self.f.parent, url)),
+        ]))
+    }
+
+    /// (is the page itself indexed?, how many of its linked pages are indexed)
+    pub fn tab_stats(&self, url: &str) -> (bool, u64) {
+        let searcher = self.reader.searcher();
+        let page = searcher
+            .search(&*self.term(self.f.url, url), &Count)
+            .unwrap_or(0);
+        let children = searcher
+            .search(&*self.term(self.f.parent, url), &Count)
+            .unwrap_or(0);
+        (page > 0, children as u64)
+    }
+
     /// Exact matches rank first; prefix matches ("rep" -> "report") fill in as you type.
-    pub fn search(&self, query: &str, limit: usize) -> Result<Vec<Hit>, String> {
+    /// `scope` = a page URL: only that page and the pages linked from it.
+    pub fn search(
+        &self,
+        query: &str,
+        limit: usize,
+        scope: Option<&str>,
+    ) -> Result<Vec<Hit>, String> {
         let query = query.trim();
         if query.is_empty() {
             return Ok(vec![]);
@@ -188,12 +222,19 @@ impl Indexer {
         prefix_qp.set_field_fuzzy(self.f.body, true, 0, true);
         let (prefix, _) = prefix_qp.parse_query_lenient(query);
 
-        let combined = BooleanQuery::new(vec![
+        let combined: Box<dyn Query> = Box::new(BooleanQuery::new(vec![
             (Occur::Should, exact.box_clone()),
             (Occur::Should, prefix),
-        ]);
+        ]));
+        let query: Box<dyn Query> = match scope {
+            Some(url) => Box::new(BooleanQuery::new(vec![
+                (Occur::Must, combined),
+                (Occur::Must, self.tab_scope(url)),
+            ])),
+            None => combined,
+        };
         let top = searcher
-            .search(&combined, &TopDocs::with_limit(limit))
+            .search(&*query, &TopDocs::with_limit(limit))
             .map_err(|e| e.to_string())?;
 
         let mut gen =

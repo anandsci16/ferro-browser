@@ -2,10 +2,17 @@
   "$schema": "../gen/schemas/remote-schema.json",
   "identifier": "content-remote",
   "description": "Any web page loaded in a tab. Pages can ONLY feed the indexer, report their title, forward keyboard shortcuts, ask to open a file:// link (the user is asked unless the host is trusted) and offer a login to save. Everything is re-checked in Rust against the tab's real URL.",
-  "webviews": ["tab-*"],
+  "webviews": [
+    "tab-*"
+  ],
   "local": false,
   "remote": {
-    "urls": ["https://*", "http://*", "https://*:*", "http://*:*"]
+    "urls": [
+      "https://*",
+      "http://*",
+      "https://*:*",
+      "http://*:*"
+    ]
   },
   "permissions": [
     "allow-ingest-page",
@@ -13,6 +20,7 @@
     "allow-tab-meta",
     "allow-content-shortcut",
     "allow-request-open-path",
-    "allow-offer-save-login"
+    "allow-offer-save-login",
+    "allow-download-intent"
   ]
 }

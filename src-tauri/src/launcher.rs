@@ -7,7 +7,7 @@
 
 use crate::settings::LaunchPolicy;
 use crate::state::AppState;
-use crate::util::{ext_of, host_matches, percent_decode, short_id};
+use crate::util::{ext_of, host_matches, is_intranet_host, percent_decode, short_id};
 use serde::Serialize;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -231,7 +231,7 @@ pub async fn request_from_page(app: AppHandle, origin: Option<Url>, raw: String)
         let st = app.state::<AppState>();
         let s = st.settings.read();
         (
-            host_matches(&s.trusted_hosts, &host),
+            is_intranet_host(&host, &s.trusted_hosts),
             s.launch_policy.clone(),
             s.allowed_programs.clone(),
             s.doc_viewer_enabled,
