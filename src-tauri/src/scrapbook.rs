@@ -30,7 +30,7 @@ pub struct ScrapItem {
     pub url: String,
     /// id of the folder it is in ("" = top level)
     pub parent: String,
-    pub created: u64,
+    pub created: i64,
     pub notes: String,
     pub pages: u32,
     pub size: u64,
@@ -281,11 +281,15 @@ async fn capture_from(
 /// The page's answer (only accepted for a capture Ferro asked this webview for).
 pub fn page_data(app: &AppHandle, label: &str, nonce: &str, page: Value) {
     let tx = {
-        let mut p = sb(app).scrap.pending.lock();
-        match p.get(nonce) {
-            Some((l, _)) if l == label => p.remove(nonce).map(|(_, tx)| tx),
-            _ => None,
-        }
+        let st = sb(app);
+        let mut p = st.scrap.pending.lock();
+        let valid = matches!(p.get(nonce), Some((l, _)) if l == label);
+        let tx = if valid {
+            p.remove(nonce).map(|(_, tx)| tx)
+        } else {
+            None
+        };
+        tx
     };
     if let Some(tx) = tx {
         let _ = tx.send(page);

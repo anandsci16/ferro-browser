@@ -162,14 +162,13 @@ pub fn request_links(app: &AppHandle, label: &str) -> Result<(), String> {
 /// The page's answer (only accepted when Ferro asked this tab for it).
 pub fn page_links(app: &AppHandle, label: &str, page_url: &str, nonce: &str, page: Value) {
     let ok = {
-        let mut p = dta(app).dta.pending.lock();
-        match p.get(label) {
-            Some((n, at)) if n == nonce && at.elapsed() < Duration::from_secs(120) => {
-                p.remove(label);
-                true
-            }
-            _ => false,
+        let st = dta(app);
+        let mut p = st.dta.pending.lock();
+        let valid = matches!(p.get(label), Some((n, at)) if n == nonce && at.elapsed() < Duration::from_secs(120));
+        if valid {
+            p.remove(label);
         }
+        valid
     };
     if !ok {
         return;
@@ -820,7 +819,7 @@ pub fn apply_mask(
     num: u32,
     url: &Url,
 ) -> PathBuf {
-    let (y, m, d) = ymd(now_secs());
+    let (y, m, d) = ymd(now_secs().max(0) as u64);
     let dirs: Vec<String> = url
         .path_segments()
         .map(|s| {

@@ -57,7 +57,7 @@ There is no npm / Node step. The UI is plain HTML/JS in `ui/`.
 
 ## Keyboard
 
-`Ctrl+T` new tab · `Ctrl+W` close · `Ctrl+Tab` next tab · `Ctrl+L` address bar · `Ctrl+K` / `Ctrl+E` search (VMA Search bar on VMA pages) · `Ctrl+\` split view · `Ctrl+Shift+V` clipboard · `Ctrl+D` add favourite · `Alt+1…9` favourites · `Alt+Enter` open in new tab · `Ctrl+F` find · `F5` reload · `F12` dev tools.
+`Ctrl+T` new tab · `Ctrl+W` close · `Ctrl+Tab` next tab · `Ctrl+L` address bar · `Ctrl+K` / `Ctrl+E` search (VMA Search bar on VMA pages) · `Ctrl+\` split view · `Ctrl+Shift+V` clipboard · `Ctrl+Shift+E` AI · `Ctrl+Shift+D` download all · `Ctrl+Shift+S` ScrapBook · `Ctrl+D` add favourite · `Alt+1…9` favourites · `Alt+Enter` open in new tab · `Ctrl+F` find · `F5` reload · `F12` dev tools.
 
 ## How it's put together
 
