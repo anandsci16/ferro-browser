@@ -22,6 +22,10 @@ pub const MAIN_WINDOW: &str = "main";
 pub const UI_LABEL: &str = "ui";
 /// Height of tab strip (38) + toolbar (42) + favourites bar (30). Must match ui/style.css.
 pub const UI_HEIGHT: f64 = 110.0;
+/// Extra row with a small navigation bar for each pane in split view (ui/style.css).
+pub const SPLIT_BAR: f64 = 30.0;
+/// Gap between the two panes in split view.
+const SPLIT_GAP: f64 = 4.0;
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -60,9 +64,30 @@ pub struct Browser {
     pub next_id: u32,
     pub overlay: bool,
     pub warm: Vec<WarmEntry>,
+    /// Split view: (left tab id, right tab id). The active tab is one of the two.
+    pub split: Option<(u32, u32)>,
 }
 
 impl Browser {
+    /// Height of the browser UI strip at the top (taller in split view).
+    pub fn ui_height(&self) -> f64 {
+        if self.split.is_some() {
+            UI_HEIGHT + SPLIT_BAR
+        } else {
+            UI_HEIGHT
+        }
+    }
+    /// Drop the split if one of its tabs is gone.
+    fn check_split(&mut self) {
+        if let Some((l, r)) = self.split {
+            let ok = l != r
+                && self.tabs.iter().any(|t| t.id == l)
+                && self.tabs.iter().any(|t| t.id == r);
+            if !ok {
+                self.split = None;
+            }
+        }
+    }
     fn alloc_id(&mut self) -> u32 {
         self.next_id += 1;
         self.next_id
@@ -84,6 +109,8 @@ impl Browser {
 pub struct TabsPayload {
     pub tabs: Vec<Tab>,
     pub active: Option<u32>,
+    /// [left, right] tab ids in split view
+    pub split: Option<[u32; 2]>,
 }
 
 /// Address of the built-in new-tab page.
@@ -141,33 +168,126 @@ pub fn layout(app: &AppHandle) {
         return;
     };
     let (w, h) = window_logical_size(&window);
-    let (overlay, active_label, labels) = {
+    // (label, x, width) for each visible pane
+    let (overlay, top, panes, labels) = {
         let st = app.state::<AppState>();
-        let b = st.browser.lock();
+        let mut b = st.browser.lock();
+        b.check_split();
+        let top = b.ui_height();
+        let label_of = |id: u32| b.tabs.iter().find(|t| t.id == id).map(|t| t.label.clone());
+        let panes: Vec<(String, f64, f64)> = match b.split {
+            Some((l, r)) => {
+                let half = ((w - SPLIT_GAP) / 2.0).floor().max(1.0);
+                [
+                    (label_of(l), 0.0, half),
+                    (label_of(r), half + SPLIT_GAP, w - half - SPLIT_GAP),
+                ]
+                .into_iter()
+                .filter_map(|(lab, x, pw)| lab.map(|lab| (lab, x, pw)))
+                .collect()
+            }
+            None => b
+                .active_tab()
+                .map(|t| vec![(t.label.clone(), 0.0, w)])
+                .unwrap_or_default(),
+        };
         (
             b.overlay,
-            b.active_tab().map(|t| t.label.clone()),
+            top,
+            panes,
             b.tabs.iter().map(|t| t.label.clone()).collect::<Vec<_>>(),
         )
     };
     if let Some(ui) = app.get_webview(UI_LABEL) {
         let _ = ui.set_position(LogicalPosition::new(0.0, 0.0));
-        let _ = ui.set_size(LogicalSize::new(w, if overlay { h } else { UI_HEIGHT }));
+        let _ = ui.set_size(LogicalSize::new(w, if overlay { h } else { top }));
     }
-    let ch = (h - UI_HEIGHT).max(1.0);
-    // show the new active tab first, then hide the rest (no flicker)
-    if let Some(label) = &active_label {
+    let ch = (h - top).max(1.0);
+    // show the visible pane(s) first, then hide the rest (no flicker)
+    for (label, x, pw) in &panes {
         if let Some(wv) = app.get_webview(label) {
-            let _ = wv.set_position(LogicalPosition::new(0.0, UI_HEIGHT));
-            let _ = wv.set_size(LogicalSize::new(w, ch));
+            let _ = wv.set_position(LogicalPosition::new(*x, top));
+            let _ = wv.set_size(LogicalSize::new(*pw, ch));
             let _ = if overlay { wv.hide() } else { wv.show() };
         }
     }
-    for label in labels.iter().filter(|l| Some(*l) != active_label.as_ref()) {
+    for label in labels
+        .iter()
+        .filter(|l| !panes.iter().any(|(p, _, _)| p == *l))
+    {
         if let Some(wv) = app.get_webview(label) {
             let _ = wv.hide();
+            let _ = wv.set_position(LogicalPosition::new(0.0, top));
             let _ = wv.set_size(LogicalSize::new(w, ch));
         }
+    }
+}
+
+// ------------------------------------------------------------------ split view
+
+/// Split button: open a copy of the current page on the right (or leave split view).
+pub fn split_toggle(app: &AppHandle) -> Result<(), String> {
+    let (active, url) = {
+        let st = app.state::<AppState>();
+        let mut b = st.browser.lock();
+        if b.split.is_some() {
+            b.split = None;
+            drop(b);
+            layout(app);
+            emit_tabs(app);
+            focus_active(app);
+            return Ok(());
+        }
+        let t = b.active_tab().ok_or("no tab")?;
+        (t.id, t.snapshot_of.clone().unwrap_or_else(|| t.url.clone()))
+    };
+    let url = if url.is_empty() || (is_app_url(&url) && !url.contains("rbdoc")) {
+        None
+    } else {
+        Some(url)
+    };
+    let right = create_tab(app, url, true)?;
+    {
+        let st = app.state::<AppState>();
+        let mut b = st.browser.lock();
+        b.split = Some((active, right));
+        b.active = Some(right);
+    }
+    layout(app);
+    emit_tabs(app);
+    Ok(())
+}
+
+pub fn split_swap(app: &AppHandle) {
+    {
+        let st = app.state::<AppState>();
+        let mut b = st.browser.lock();
+        if let Some((l, r)) = b.split {
+            b.split = Some((r, l));
+        }
+    }
+    layout(app);
+    emit_tabs(app);
+}
+
+/// You clicked inside a pane: it becomes the active tab (toolbar follows it).
+pub fn pane_focused(app: &AppHandle, label: &str) {
+    let changed = {
+        let st = app.state::<AppState>();
+        let mut b = st.browser.lock();
+        let Some(id) = b.tabs.iter().find(|t| t.label == label).map(|t| t.id) else {
+            return;
+        };
+        match b.split {
+            Some((l, r)) if (id == l || id == r) && b.active != Some(id) => {
+                b.active = Some(id);
+                true
+            }
+            _ => false,
+        }
+    };
+    if changed {
+        emit_tabs(app);
     }
 }
 
@@ -178,6 +298,7 @@ pub fn emit_tabs(app: &AppHandle) {
         TabsPayload {
             tabs: b.tabs.clone(),
             active: b.active,
+            split: b.split.map(|(l, r)| [l, r]),
         }
     };
     // Remember open tabs for "restore session" (skip document previews: they are in-memory).
@@ -258,20 +379,37 @@ fn content_builder(app: &AppHandle, label: &str, url: WebviewUrl) -> WebviewBuil
     {
         builder = builder.additional_browser_args(&st.session_args);
     }
+    if let Some(dir) = &st.dirs.webview {
+        builder = builder.data_directory(dir.clone()); // portable profile
+    }
     builder
 }
 
 fn create_webview(app: &AppHandle, label: &str, url: WebviewUrl) -> Result<Webview, String> {
+    create_webview_ex(app, label, url, false)
+}
+
+/// `background`: pre-loaded / live-loading webviews must not take keyboard focus.
+fn create_webview_ex(
+    app: &AppHandle,
+    label: &str,
+    url: WebviewUrl,
+    background: bool,
+) -> Result<Webview, String> {
     let window = app
         .get_window(MAIN_WINDOW)
         .ok_or_else(|| "main window is gone".to_string())?;
     let (w, h) = window_logical_size(&window);
-    let builder = content_builder(app, label, url);
+    let top = app.state::<AppState>().browser.lock().ui_height();
+    let mut builder = content_builder(app, label, url);
+    if background {
+        builder = builder.focused(false);
+    }
     window
         .add_child(
             builder,
-            LogicalPosition::new(0.0, UI_HEIGHT),
-            LogicalSize::new(w, (h - UI_HEIGHT).max(1.0)),
+            LogicalPosition::new(0.0, top),
+            LogicalSize::new(w, (h - top).max(1.0)),
         )
         .map_err(|e| e.to_string())
 }
@@ -319,6 +457,9 @@ pub fn create_tab(app: &AppHandle, url: Option<String>, activate: bool) -> Resul
             },
         );
         if activate || b.active.is_none() {
+            if let (Some((l, r)), Some(cur)) = (b.split, b.active) {
+                b.split = Some(if cur == l { (id, r) } else { (l, id) });
+            }
             b.active = Some(id);
         }
     }
@@ -367,6 +508,12 @@ pub fn activate_tab(app: &AppHandle, id: u32) {
         let st = app.state::<AppState>();
         let mut b = st.browser.lock();
         if b.tabs.iter().any(|t| t.id == id) {
+            if let (Some((l, r)), Some(cur)) = (b.split, b.active) {
+                if id != l && id != r {
+                    // show the chosen tab in the pane you were using
+                    b.split = Some(if cur == l { (id, r) } else { (l, id) });
+                }
+            }
             b.active = Some(id);
         }
     }
@@ -497,7 +644,7 @@ fn start_live_load(app: &AppHandle, tab_label: &str, url: &str) -> Result<(), St
     cancel_live_load(app, tab_label);
     let parsed = Url::parse(url).map_err(|e| e.to_string())?;
     let live_label = format!("tab-w{}", short_id());
-    let wv = create_webview(app, &live_label, WebviewUrl::External(parsed))?;
+    let wv = create_webview_ex(app, &live_label, WebviewUrl::External(parsed), true)?;
     let _ = wv.hide();
     app.state::<AppState>().browser.lock().warm.push(WarmEntry {
         key: warm_key(url),
@@ -956,7 +1103,7 @@ pub async fn ensure_warm(app: &AppHandle) {
             continue;
         };
         let label = format!("tab-w{}", short_id());
-        match create_webview(app, &label, WebviewUrl::External(parsed)) {
+        match create_webview_ex(app, &label, WebviewUrl::External(parsed), true) {
             Ok(wv) => {
                 let _ = wv.hide();
                 let st = app.state::<AppState>();
@@ -1211,6 +1358,9 @@ pub fn init_window(app: &AppHandle) -> Result<(), String> {
     {
         let args = app.state::<AppState>().session_args.clone();
         ui = ui.additional_browser_args(&args);
+    }
+    if let Some(dir) = app.state::<AppState>().dirs.webview.clone() {
+        ui = ui.data_directory(dir);
     }
     window
         .add_child(

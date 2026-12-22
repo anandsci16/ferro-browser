@@ -272,7 +272,7 @@ pub fn optimise(html: &str, page_url: &str) -> String {
             unique.push(t);
         }
     }
-    let html = strip_event_handlers(&html);
+    let html = strip_event_handlers(&html).replace(" data-vds-hidden=\"\"", "");
     let html = html.replace("<img ", "<img loading=\"lazy\" decoding=\"async\" ");
     let has_base = html.to_ascii_lowercase().contains("<base ");
     let mut head = String::new();
@@ -368,8 +368,10 @@ pub fn serve(app: &AppHandle, id: &str) -> Option<Vec<u8>> {
          font:13px/1.5 'Segoe UI',Arial,sans-serif;background:#fff6d6;color:#5a4300;\
          border-bottom:1px solid #e8cf80;padding:5px 12px\">⚡ Saved copy from {age} — shown instantly. \
          <span id=\"ferro-snap-status\">Loading the live page in the background…</span> \
-         <a href=\"/live/{id}\" style=\"color:#1d4ed8;margin-left:8px\">Open live page now</a></div>",
+         <a href=\"{live}\" style=\"color:#1d4ed8;margin-left:8px\">Open live page now</a></div>",
         age = esc(&age_text(meta.saved_at)),
+        // absolute: the copy has <base href> pointing at the live server
+        live = esc(&crate::viewer::doc_url(&format!("live/{id}"))),
     );
     Some(insert_after_open(&html, "body", &banner).into_bytes())
 }

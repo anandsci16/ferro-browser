@@ -23,6 +23,8 @@
     "allow-offer-save-login",
     "allow-download-intent",
     "allow-snapshot-check",
-    "allow-save-snapshot"
+    "allow-save-snapshot",
+    "allow-clip-add",
+    "allow-get-shortcuts"
   ]
 }

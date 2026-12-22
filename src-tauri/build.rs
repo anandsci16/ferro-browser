@@ -37,6 +37,20 @@ const COMMANDS: &[&str] = &[
     "crawl_tab",
     "find_in_page",
     "clear_snapshots",
+    "split_toggle",
+    "split_swap",
+    "page_search",
+    "list_clips",
+    "pin_clip",
+    "delete_clip",
+    "clear_clips",
+    "add_clip",
+    "use_text",
+    "get_shortcut_list",
+    "save_shortcuts",
+    "localsend_info",
+    "localsend_send",
+    "data_location",
     // called from inside web pages by the injected content script
     "ingest_page",
     "ingest_child",
@@ -47,6 +61,8 @@ const COMMANDS: &[&str] = &[
     "download_intent",
     "snapshot_check",
     "save_snapshot",
+    "clip_add",
+    "get_shortcuts",
 ];
 
 fn main() {

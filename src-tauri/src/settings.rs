@@ -59,6 +59,20 @@ pub struct Settings {
     // Logins
     pub offer_save_logins: bool,
     pub never_save_hosts: Vec<String>,
+
+    // VMA Search bar (built-in bookmarklet)
+    pub vma_search_auto: bool,
+    pub vma_search_hosts: Vec<String>,
+
+    // Clipboard & shortcut words
+    pub clipboard_watch_all: bool,
+    pub shortcuts_all_sites: bool,
+
+    // LocalSend
+    pub localsend_enabled: bool,
+    pub localsend_name: String,
+    pub localsend_auto_copy: bool,
+    pub localsend_accept_files: bool,
 }
 
 impl Default for Settings {
@@ -108,6 +122,14 @@ impl Default for Settings {
             allowed_programs: vec![],
             offer_save_logins: true,
             never_save_hosts: vec![],
+            vma_search_auto: true,
+            vma_search_hosts: vec!["vma".into()],
+            clipboard_watch_all: false,
+            shortcuts_all_sites: false,
+            localsend_enabled: true,
+            localsend_name: String::new(),
+            localsend_auto_copy: true,
+            localsend_accept_files: true,
         }
     }
 }
@@ -118,6 +140,8 @@ impl Settings {
         self.disk_cache_mb != other.disk_cache_mb
             || self.gpu_flags != other.gpu_flags
             || self.integrated_auth_hosts != other.integrated_auth_hosts
+            || self.localsend_enabled != other.localsend_enabled
+            || self.localsend_name != other.localsend_name
     }
 }
 
@@ -196,4 +220,15 @@ pub fn save_json<T: Serialize>(path: &Path, value: &T) -> io::Result<()> {
     let bytes = serde_json::to_vec_pretty(value).map_err(io::Error::other)?;
     fs::write(&tmp, bytes)?;
     fs::rename(&tmp, path)
+}
+
+/// Name shown in the LocalSend app on your phone.
+pub fn localsend_alias(s: &Settings) -> String {
+    if !s.localsend_name.trim().is_empty() {
+        return s.localsend_name.trim().to_string();
+    }
+    let pc = std::env::var("COMPUTERNAME")
+        .or_else(|_| std::env::var("HOSTNAME"))
+        .unwrap_or_else(|_| "PC".into());
+    format!("Ferro ({pc})")
 }

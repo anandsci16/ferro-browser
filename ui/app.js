@@ -10,6 +10,8 @@ const S = {
   items: [], sel: -1, suggestSeq: 0, searchSeq: 0,
   dialogs: [], dialog: null,
   settingsTab: 'favorites', favDraft: [], logins: [], editingLogin: null,
+  split: null, clipTab: 'clips', clips: [], words: [], wordsDraft: null, devices: [], ls: null,
+  clipFilter: '', sendTo: null, dataFolder: null,
 };
 
 const $ = (q, root = document) => root.querySelector(q);
@@ -55,6 +57,10 @@ const ICONS = {
   bolt: '<path d="M13 2L4 14h7l-1 8 9-12h-7z"/>',
   link: '<path d="M10 14a5 5 0 0 0 7 0l3-3a5 5 0 0 0-7-7l-1 1"/><path d="M14 10a5 5 0 0 0-7 0l-3 3a5 5 0 0 0 7 7l1-1"/>',
   arrow: '<path d="M5 12h14M13 6l6 6-6 6"/>',
+  split: '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M12 4v16"/>',
+  clip: '<rect x="6" y="4" width="12" height="17" rx="2"/><path d="M9 4V3h6v1M9 10h6M9 14h6"/>',
+  swap: '<path d="M7 7h13l-4-4M17 17H4l4 4"/>',
+  phone: '<rect x="7" y="2" width="10" height="20" rx="2"/><path d="M11 18h2"/>',
 };
 function icon(name) {
   return h('span', {
@@ -91,6 +97,16 @@ function toast(msg, path) {
 }
 const fail = (e) => toast(String(e));
 
+/// A toast with its own buttons: actions = [[label, fn], ...]
+function toastActions(msg, actions, ms) {
+  const t = $('#toast');
+  t.replaceChildren(h('span', { text: msg, title: msg }),
+    ...actions.map(([label, fn]) => h('button', { text: label, onclick: () => { t.hidden = true; fn(); } })));
+  t.hidden = false;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { t.hidden = true; }, ms || 12000);
+}
+
 // ------------------------------------------------------------------ tabs & toolbar
 
 function renderTabs() {
@@ -115,6 +131,45 @@ function renderTabs() {
     }, icon('close')));
   }));
   updateToolbar();
+  renderSplit();
+}
+
+// ------------------------------------------------------------------ split view
+
+function favIcon(t) {
+  return t.loading
+    ? h('span', { class: 'spinner' })
+    : t.favicon
+      ? h('img', { class: 'favicon', src: t.favicon, alt: '', onerror: (e) => e.target.replaceWith(icon('globe')) })
+      : icon(isDoc(t.url) ? 'file' : isInternal(t.url) ? 'bolt' : 'globe');
+}
+
+function renderSplit() {
+  const bar = $('#splitbar');
+  const on = !!S.split;
+  document.body.classList.toggle('split', on);
+  bar.hidden = !on;
+  if (!on) { bar.replaceChildren(); return; }
+  const pane = (id, right) => {
+    const t = S.tabs.find((x) => x.id === id);
+    if (!t) return h('div', { class: 'pane' });
+    const nav = (action) => (e) => { e.stopPropagation(); invoke('nav_action', { action, tabId: id }).catch(fail); };
+    return h('div', {
+      class: 'pane' + (id === S.active ? ' on' : ''),
+      title: tabTitle(t) + (liveUrl(t) ? '\n' + liveUrl(t) : ''),
+      onclick: () => { if (id !== S.active) invoke('activate_tab', { id }); },
+    },
+    h('button', { class: 'icon', title: 'Back', onclick: nav('back') }, icon('back')),
+    h('button', { class: 'icon', title: 'Forward', onclick: nav('forward') }, icon('fwd')),
+    h('button', { class: 'icon', title: t.loading ? 'Stop' : 'Reload', onclick: nav(t.loading ? 'stop' : 'reload') }, icon(t.loading ? 'stop' : 'reload')),
+    favIcon(t),
+    h('span', { class: 'pane-title', text: tabTitle(t) }),
+    t.snapshotOf ? h('span', { class: 'saved', text: '⚡ saved' }) : null,
+    h('span', { class: 'pane-url', text: shownUrl(liveUrl(t)) }),
+    right ? h('button', { class: 'icon', title: 'Swap sides', onclick: (e) => { e.stopPropagation(); invoke('split_swap'); } }, icon('swap')) : null,
+    right ? h('button', { class: 'icon', title: 'Close split view (both tabs stay open) — Ctrl+\\', onclick: (e) => { e.stopPropagation(); invoke('split_toggle'); } }, icon('close')) : null);
+  };
+  bar.replaceChildren(pane(S.split[0], false), h('div', { class: 'pane-gap' }), pane(S.split[1], true));
 }
 
 const liveUrl = (t) => (t && (t.snapshotOf || t.url)) || '';
@@ -126,6 +181,8 @@ function savedAge(ts) {
 
 function updateToolbar() {
   const t = activeTab();
+  $('#btn-split').classList.toggle('on', !!S.split);
+  $('#btn-split').title = S.split ? 'Close split view (Ctrl+\\)' : 'Split view: open this page again side by side (Ctrl+\\)';
   if (!S.editing) $('#address').value = t ? (t.snapshotOf || shownUrl(t.url)) : '';
   const loading = !!(t && t.loading);
   const rb = $('#btn-reload');
@@ -429,6 +486,144 @@ async function runSearch() {
     : 'No matches.' })]));
 }
 
+// 🔍 / Ctrl+K: the page decides (VMA Search bar on list pages), Shift = Ferro's own index
+function pageSearch(ferroOnly) {
+  if (ferroOnly) { openSearch(); return; }
+  closeOverlay();
+  invoke('page_search').catch(() => openSearch());
+}
+
+// ------------------------------------------------------------------ clipboard, shortcut words, phone
+
+async function openClip(tab) {
+  if (tab) S.clipTab = tab;
+  await openOverlay('clip');
+  const [clips, words, ls] = await Promise.all([
+    invoke('list_clips').catch(() => S.clips),
+    invoke('get_shortcut_list').catch(() => S.words),
+    invoke('localsend_info').catch(() => null),
+  ]);
+  S.clips = clips; S.words = words; S.ls = ls; if (ls) S.devices = ls.devices;
+  S.wordsDraft = null;
+  renderClip();
+}
+
+function renderClip() {
+  document.querySelectorAll('#clip-nav button').forEach((b) => b.classList.toggle('on', b.dataset.tab === S.clipTab));
+  const body = h('div');
+  $('#clip-body').replaceChildren(body);
+  ({ clips: renderClips, words: renderWords, phone: renderPhone })[S.clipTab](body);
+}
+
+function srcLabel(src) {
+  if (/^localsend/i.test(src || '')) return '📱 ' + (src.split(':').slice(1).join(':').trim() || 'from phone');
+  return { page: 'copied in Ferro', phone: '📱 from phone', clipboard: 'Windows clipboard', manual: 'added' }[src] || src || '';
+}
+
+function ago(at) {
+  const s = Math.max(0, Date.now() / 1000 - at);
+  return s < 60 ? 'just now' : s < 3600 ? `${Math.round(s / 60)} min ago` : s < 86400 ? `${Math.round(s / 3600)} h ago` : new Date(at * 1000).toLocaleDateString();
+}
+
+const useText = (text, mode) => invoke('use_text', { text, mode })
+  .then(() => { if (mode === 'insert') closeOverlay(); toast(mode === 'insert' ? 'Pasted' : 'Copied — Ctrl+V to paste'); })
+  .catch(fail);
+
+async function sendToPhone(text) {
+  const devs = S.devices || [];
+  if (!devs.length) { toast('No phone found. Open LocalSend on the phone (same network).'); openClip('phone'); return; }
+  const fp = (devs.find((d) => d.fingerprint === S.sendTo) || devs[0]).fingerprint;
+  const d = devs.find((x) => x.fingerprint === fp);
+  toast(`Sending to ${d.alias}…`);
+  try { toast(await invoke('localsend_send', { fingerprint: fp, text })); } catch (e) { fail(e); }
+}
+
+function renderClips(body) {
+  const search = h('input', {
+    class: 'big-input', placeholder: 'Search copied text', value: S.clipFilter, spellcheck: 'false',
+    oninput: (e) => { S.clipFilter = e.target.value; draw(); },
+  });
+  const list = h('div');
+  const draw = () => {
+    const q = S.clipFilter.trim().toLowerCase();
+    const items = S.clips.filter((c) => !q || c.text.toLowerCase().includes(q));
+    list.replaceChildren(...(items.length ? items.map((c) => {
+      const txt = h('div', { class: 'clip-text', text: c.text, title: 'Click to copy. Double-click to show all.', onclick: () => useText(c.text, 'copy'), ondblclick: (e) => e.currentTarget.classList.toggle('open') });
+      return h('div', { class: 'clip' + (c.pinned ? ' pinned' : '') },
+        h('div', { style: 'flex:1;min-width:0' }, txt,
+          h('div', { class: 'clip-meta', text: `${c.pinned ? '📌 pinned · ' : ''}${srcLabel(c.source)} · ${ago(c.at)} · ${c.text.length} chars` })),
+        h('div', { class: 'clip-actions' },
+          h('button', { class: 'chip', text: 'Copy', onclick: () => useText(c.text, 'copy') }),
+          h('button', { class: 'chip', text: 'Paste into page', title: 'Types it where the cursor is in the page', onclick: () => useText(c.text, 'insert') }),
+          h('button', { class: 'chip', text: '📱 Send', title: 'Send to phone (LocalSend)', onclick: () => sendToPhone(c.text) }),
+          h('button', { class: 'chip' + (c.pinned ? ' pin-on' : ''), text: c.pinned ? 'Unpin' : '📌 Pin', disabled: !c.id, onclick: async () => { S.clips = await invoke('pin_clip', { id: c.id, pinned: !c.pinned }).catch((e) => { fail(e); return S.clips; }); draw(); } }),
+          h('button', { class: 'chip', text: 'Make word', title: 'Save as a shortcut word', onclick: () => { S.wordsDraft = [...S.words.map((w) => ({ ...w })), { key: '', text: c.text }]; S.clipTab = 'words'; renderClip(); } }),
+          h('button', { class: 'chip danger', text: '✕', title: 'Delete', disabled: !c.id, onclick: async () => { S.clips = await invoke('delete_clip', { id: c.id }).catch((e) => { fail(e); return S.clips; }); draw(); } })));
+    }) : [h('p', { class: 'note', text: q ? 'Nothing matches.' : 'Text you copy in Ferro (Ctrl+C) and text sent from your phone shows here. Pin what you use often — pinned items are never removed.' })]));
+  };
+  body.append(search,
+    h('div', { class: 'toolbar-row' },
+      h('button', { class: 'btn', text: 'Add Windows clipboard', title: 'Add whatever is on the clipboard now (e.g. copied in Outlook)', onclick: async () => { try { S.clips = await invoke('add_clip', { text: null }); draw(); } catch (e) { fail(e); } } }),
+      h('span', { style: 'flex:1' }),
+      h('button', { class: 'btn danger', text: 'Clear unpinned', onclick: async () => { S.clips = await invoke('clear_clips').catch(() => S.clips); draw(); } })),
+    list);
+  draw();
+  setTimeout(() => search.focus(), 30);
+}
+
+function renderWords(body) {
+  if (!S.wordsDraft) S.wordsDraft = S.words.map((w) => ({ ...w }));
+  const d = S.wordsDraft;
+  if (!d.length) d.push({ key: '', text: '' });
+  const rows = d.map((w, i) => h('tr', null,
+    h('td', { class: 'word-key' }, h('input', { type: 'text', value: w.key, placeholder: 'e.g. ackm', spellcheck: 'false', oninput: (e) => { w.key = e.target.value.replace(/\s+/g, ''); } })),
+    h('td', null, (() => { const t = h('textarea', { placeholder: 'Full text, e.g. a complete mail', oninput: (e) => { w.text = e.target.value; } }); t.value = w.text; return t; })()),
+    h('td', { class: 'row-actions' },
+      h('button', { class: 'mini', title: 'Copy text', text: '⧉', onclick: () => useText(w.text, 'copy') }),
+      h('button', { class: 'mini', title: 'Remove', text: '✕', onclick: () => { d.splice(i, 1); renderClip(); } }))));
+  body.append(
+    h('p', { class: 'note', text: 'Type a shortcut word in any text box on an intranet page (VMA mail, forms…) and press Space or Tab — it is replaced by the full text. Words are matched exactly (case ignored if no exact match).' }),
+    h('table', { class: 'edit' }, h('tr', null, h('th', { text: 'Word' }), h('th', { text: 'Replaced by' }), h('th')), rows),
+    h('div', { class: 'toolbar-row' },
+      h('button', { class: 'btn', text: '+ Add word', onclick: () => { d.push({ key: '', text: '' }); renderClip(); } }),
+      h('span', { style: 'flex:1' }),
+      h('button', { class: 'btn primary', text: 'Save words', onclick: async () => {
+        try {
+          S.words = await invoke('save_shortcuts', { shortcuts: d.filter((w) => w.key.trim() && w.text) });
+          S.wordsDraft = null; renderClip(); toast(`${S.words.length} shortcut word(s) saved`);
+        } catch (e) { fail(e); }
+      } })));
+}
+
+function renderPhone(body) {
+  const ls = S.ls || {};
+  const devs = S.devices || [];
+  if (!S.sendTo && devs.length) S.sendTo = devs[0].fingerprint;
+  const box = h('textarea', { id: 'send-text', placeholder: 'Text to send to the phone' });
+  const t = activeTab();
+  body.append(
+    h('div', { class: 'card' },
+      h('div', null, h('span', { class: 'status-dot' + (ls.running ? '' : ' off') }),
+        h('b', { text: ls.running ? `Ferro is visible on your phones as “${ls.name}”` : 'LocalSend is off' }),
+        ls.running ? h('span', { class: 'muted', text: `  · port ${ls.port}` }) : null),
+      h('p', { class: 'note', text: ls.running
+        ? 'On the phone open LocalSend → Send → Text, type or paste, then tap this PC. The text pops up here, is copied to the clipboard and kept in Clipboard. Files go to Downloads\\LocalSend. Phone and PC must be on the same network; if the PC is not listed, allow Ferro in the Windows Firewall prompt (private networks).'
+        : 'Switch it on in ⚙ → Settings → Clipboard & phone, then restart Ferro.' })),
+    h('div', { class: 'section-title', text: devs.length ? 'Phones found' : 'No phones found yet' }),
+    ...(devs.length ? devs.map((d) => h('label', { class: 'device' },
+      h('input', { type: 'radio', name: 'dev', checked: d.fingerprint === S.sendTo, onchange: () => { S.sendTo = d.fingerprint; } }),
+      icon('phone'),
+      h('div', { class: 'grow' }, h('b', { text: d.alias }), h('div', { class: 'muted', text: `${d.deviceModel || d.deviceType} · ${d.ip}` })))) :
+      [h('p', { class: 'note', text: 'Open the LocalSend app on the phone (it announces itself when it starts).' })]),
+    h('div', { class: 'section-title', text: 'Send text to the phone' }),
+    box,
+    h('div', { class: 'toolbar-row' },
+      h('button', { class: 'btn', text: 'This page link', disabled: !t || !liveUrl(t), onclick: () => { box.value = liveUrl(t); } }),
+      h('button', { class: 'btn', text: 'Latest copied text', disabled: !S.clips.length, onclick: () => { box.value = S.clips[0].text; } }),
+      h('span', { style: 'flex:1' }),
+      h('button', { class: 'btn primary', text: 'Send', disabled: !devs.length, onclick: () => sendToPhone(box.value) })));
+}
+
 // ------------------------------------------------------------------ settings panel
 
 async function openSettings(tab) {
@@ -590,11 +785,33 @@ const SETTINGS_FORM = [
     ['offerSaveLogins', 'bool', 'Offer to save passwords'],
     ['neverSaveHosts', 'list', 'Never offer for these hosts'],
   ]],
+  ['VMA Search', [
+    ['vmaSearchAuto', 'bool', 'Show the VMA Search bar on VMA pages', 'Your VMA Search v10.5 bar, built in. 🔍 / Ctrl+K opens it on any intranet list page.'],
+    ['vmaSearchHosts', 'list', 'Show it automatically on these hosts', 'One per line, * wildcard (default: vma).'],
+  ]],
+  ['Clipboard & phone', [
+    ['clipboardWatchAll', 'bool', 'Also keep text copied in other programs', 'Off = only text copied inside Ferro (and texts from your phone).'],
+    ['shortcutsAllSites', 'bool', 'Shortcut words on all websites', 'Off = only on intranet pages, so outside websites never see your saved texts.'],
+    ['localsendEnabled', 'bool', 'LocalSend: show Ferro on phones in the network', 'Restart needed. Windows asks once to allow Ferro through the firewall — allow it for private networks.'],
+    ['localsendName', 'text', 'Name shown on the phone', 'Empty = Ferro (computer name). Restart needed.'],
+    ['localsendAutoCopy', 'bool', 'Put text from the phone straight on the clipboard'],
+    ['localsendAcceptFiles', 'bool', 'Accept files from the phone (saved to Downloads\\LocalSend)'],
+  ]],
 ];
 
 async function renderSettingsForm(body) {
   try { S.settings = await invoke('get_settings'); } catch (e) { /* keep last */ }
   const draft = { ...S.settings };
+  const loc = await invoke('data_location').catch(() => null);
+  if (loc) {
+    body.append(h('div', { class: 'card' },
+      h('b', { text: loc.portable ? 'Portable: everything is saved next to Ferro' : 'Data folder' }),
+      h('div', { class: 'muted', text: loc.folder }),
+      h('div', { class: 'note', text: loc.portable
+        ? 'Settings, favourites, saved passwords, clipboard, index and saved copies live in this FerroData folder. Copy ferro-browser.exe together with FerroData (e.g. to a pen drive) and everything continues on the other PC. Anyone who has the folder can read the saved passwords — keep the pen drive safe.'
+        : 'Ferro is installed under Program Files, so data is kept in your Windows profile. For a pen-drive copy, put ferro-browser.exe in any normal folder (or on the pen drive) — it then keeps everything in a FerroData folder next to itself.' }),
+      h('div', { class: 'toolbar-row' }, h('button', { class: 'btn', text: 'Open folder', onclick: () => invoke('open_path', { path: loc.folder }).catch(fail) }))));
+  }
   for (const [section, fields] of SETTINGS_FORM) {
     body.append(h('div', { class: 'section-title', text: section }));
     const grid = h('div', { class: 'grid-form' });
@@ -639,10 +856,12 @@ async function renderSettingsForm(body) {
 function renderHelp(body) {
   const keys = [
     ['Ctrl+T', 'New tab'], ['Ctrl+W', 'Close tab'], ['Ctrl+Tab / Ctrl+Shift+Tab', 'Next / previous tab'],
-    ['Ctrl+L', 'Address bar'], ['Ctrl+K (Ctrl+E inside pages)', 'Index & search this tab'],
+    ['Ctrl+L', 'Address bar'], ['Ctrl+K / Ctrl+E', 'Search: VMA Search bar on VMA pages, otherwise Ferro index (Shift+click 🔍 = Ferro index)'],
     ['Ctrl+D', 'Add page to favourites'], ['Alt+1 … Alt+9', 'Open favourite 1–9'],
     ['Alt+Enter in address bar', 'Open in new tab'], ['Ctrl+F', 'Find in page'], ['Ctrl + / Ctrl − / Ctrl+0', 'Zoom'],
     ['F5', 'Reload'], ['Alt+← / Alt+→', 'Back / forward'], ['F12', 'Developer tools'], ['Middle-click / Ctrl+click', 'Open link in background tab'],
+    ['Ctrl+\\', 'Split view on / off (opens this page again on the right)'], ['Ctrl+Shift+V', 'Clipboard history, shortcut words, phone'],
+    ['word + Space / Tab', 'Expand a shortcut word in any text box (intranet pages)'],
   ];
   body.append(
     h('table', { class: 'keys' }, keys.map(([k, d]) => h('tr', null, h('td', null, h('kbd', { text: k })), h('td', { text: d })))),
@@ -723,7 +942,9 @@ document.addEventListener('keydown', (e) => {
   if (ctrl && !e.shiftKey && k === 't') { e.preventDefault(); closeOverlay(); invoke('new_tab', {}).catch(fail); }
   else if (ctrl && k === 'w') { e.preventDefault(); if (S.active) invoke('close_tab', { id: S.active }); }
   else if (ctrl && k === 'l') { e.preventDefault(); focusAddress(); }
-  else if (ctrl && (k === 'k' || k === 'e')) { e.preventDefault(); openSearch(); }
+  else if (ctrl && (k === 'k' || k === 'e')) { e.preventDefault(); pageSearch(e.shiftKey); }
+  else if (ctrl && e.shiftKey && k === 'v' && document.activeElement === document.body) { e.preventDefault(); openClip(); }
+  else if (ctrl && !e.shiftKey && k === '\\') { e.preventDefault(); invoke('split_toggle').catch(fail); }
   else if (ctrl && k === 'd') { e.preventDefault(); addFavorite(); }
   else if (ctrl && k === 'tab') { e.preventDefault(); invoke('cycle_tab', { delta: e.shiftKey ? -1 : 1 }); }
   else if (e.altKey && /^Digit[1-9]$/.test(e.code || '')) {
@@ -759,7 +980,10 @@ async function init() {
     const t = activeTab();
     if (t && S.favorites.some((f) => f.target === liveUrl(t))) openSettings('favorites'); else addFavorite();
   });
-  $('#btn-search').addEventListener('click', () => (S.overlay === 'search' ? closeOverlay(true) : openSearch()));
+  $('#btn-search').addEventListener('click', (e) => (S.overlay === 'search' ? closeOverlay(true) : pageSearch(e.shiftKey)));
+  $('#btn-split').addEventListener('click', () => { closeOverlay(); invoke('split_toggle').catch(fail); });
+  $('#btn-clip').addEventListener('click', () => (S.overlay === 'clip' ? closeOverlay(true) : openClip()));
+  document.querySelectorAll('#clip-nav button').forEach((b) => b.addEventListener('click', () => openClip(b.dataset.tab)));
   $('#btn-menu').addEventListener('click', () => (S.overlay === 'settings' ? closeOverlay(true) : openSettings()));
   document.querySelectorAll('#settings-nav button').forEach((b) => b.addEventListener('click', () => openSettings(b.dataset.tab)));
   document.querySelectorAll('[data-close]').forEach((b) => b.addEventListener('click', () => closeOverlay(true)));
@@ -770,7 +994,19 @@ async function init() {
   }));
   wireAddressBar();
 
-  await listen('tabs', (e) => { S.tabs = e.payload.tabs; S.active = e.payload.active; renderTabs(); });
+  await listen('tabs', (e) => { S.tabs = e.payload.tabs; S.active = e.payload.active; S.split = e.payload.split || null; renderTabs(); });
+  await listen('clips', (e) => { S.clips = e.payload; if (S.overlay === 'clip' && S.clipTab === 'clips') renderClip(); });
+  await listen('localsend-devices', (e) => { S.devices = e.payload; if (S.overlay === 'clip') renderClip(); });
+  await listen('localsend-text', (e) => {
+    const { from, text, copied } = e.payload;
+    S.clips = [{ id: '', text, pinned: false, at: Date.now() / 1000, source: 'phone' }, ...S.clips.filter((c) => c.text !== text)];
+    const preview = text.replace(/\s+/g, ' ').slice(0, 80);
+    toastActions(`📱 ${from}: ${preview}${copied ? '  (copied)' : ''}`, [
+      ['Paste into page', () => invoke('use_text', { text, mode: 'insert' }).catch(fail)],
+      copied ? null : ['Copy', () => invoke('use_text', { text, mode: 'copy' }).then(() => toast('Copied')).catch(fail)],
+      ['Clipboard', () => openClip('clips')],
+    ].filter(Boolean), 15000);
+  });
   await listen('favorites', (e) => { S.favorites = e.payload; renderFavs(); });
   await listen('toast', (e) => toast(e.payload.message, e.payload.path));
   await listen('launch-request', (e) => enqueueDialog({ type: 'launch', ...e.payload }));
@@ -778,13 +1014,15 @@ async function init() {
   await listen('ui-action', (e) => {
     const a = e.payload.action;
     if (a === 'focus-address') { closeOverlay(); focusAddress(); }
-    else if (a === 'search') openSearch();
+    else if (a === 'search' || a === 'ferro-search') openSearch();
+    else if (a === 'clipboard') openClip();
     else if (a === 'add-favorite') addFavorite();
   });
 
   try {
     const st = await invoke('get_state');
     S.tabs = st.tabs; S.active = st.active; S.favorites = st.favorites; S.settings = st.settings; S.indexed = st.indexedPages;
+    S.split = st.split || null;
   } catch (e) { fail(e); }
   renderTabs();
   renderFavs();

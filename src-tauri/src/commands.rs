@@ -21,17 +21,19 @@ pub struct UiState {
     pub favorites: Vec<Favorite>,
     pub settings: Settings,
     pub indexed_pages: u64,
+    pub split: Option<[u32; 2]>,
 }
 
 #[tauri::command]
 pub fn get_state(state: State<'_, AppState>) -> UiState {
-    let (tabs, active) = {
+    let (tabs, active, split) = {
         let b = state.browser.lock();
-        (b.tabs.clone(), b.active)
+        (b.tabs.clone(), b.active, b.split.map(|(l, r)| [l, r]))
     };
     UiState {
         tabs,
         active,
+        split,
         favorites: state.favorites.read().clone(),
         settings: state.settings.read().clone(),
         indexed_pages: state.indexer.num_docs(),
@@ -92,7 +94,22 @@ pub async fn navigate_input(
 }
 
 #[tauri::command]
-pub async fn nav_action(app: AppHandle, action: String) -> Result<(), String> {
+pub async fn nav_action(app: AppHandle, action: String, tab_id: Option<u32>) -> Result<(), String> {
+    // the small per-pane bar in split view names its tab: make it the active one first
+    if let Some(id) = tab_id {
+        let changed = {
+            let st = app.state::<AppState>();
+            let mut b = st.browser.lock();
+            let ok = b.tabs.iter().any(|t| t.id == id) && b.active != Some(id);
+            if ok {
+                b.active = Some(id);
+            }
+            ok
+        };
+        if changed {
+            browser::emit_tabs(&app);
+        }
+    }
     if action == "home" {
         let home = app.state::<AppState>().settings.read().home_page.clone();
         let target = if home.trim().is_empty() {
@@ -536,9 +553,12 @@ pub async fn save_login(app: AppHandle, login: LoginInput) -> Result<Vec<SavedLo
     };
     if !login.password.is_empty() {
         let (pid, pw) = (id.clone(), login.password.clone());
-        tauri::async_runtime::spawn_blocking(move || crate::autologin::set_password(&pid, &pw))
-            .await
-            .map_err(err)??;
+        let app3 = app.clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            crate::autologin::set_password(&app3, &pid, &pw)
+        })
+        .await
+        .map_err(err)??;
     } else if login.id.is_empty() {
         return Err("Enter a password.".into());
     }
@@ -567,8 +587,11 @@ pub async fn save_login(app: AppHandle, login: LoginInput) -> Result<Vec<SavedLo
 #[tauri::command]
 pub async fn delete_login(app: AppHandle, id: String) -> Result<Vec<SavedLogin>, String> {
     let pid = id.clone();
-    let _ =
-        tauri::async_runtime::spawn_blocking(move || crate::autologin::delete_password(&pid)).await;
+    let _ = {
+        let app3 = app.clone();
+        tauri::async_runtime::spawn_blocking(move || crate::autologin::delete_password(&app3, &pid))
+            .await
+    };
     let st = app.state::<AppState>();
     let list = {
         let mut logins = st.logins.write();
@@ -607,4 +630,163 @@ pub async fn reveal_path(path: String) -> Result<(), String> {
     let p = crate::launcher::parse_target(&path).ok_or("empty path")?;
     crate::launcher::reveal(&p);
     Ok(())
+}
+
+// ------------------------------------------------------------------ split view
+
+#[tauri::command]
+pub async fn split_toggle(app: AppHandle) -> Result<(), String> {
+    browser::split_toggle(&app)
+}
+
+#[tauri::command]
+pub async fn split_swap(app: AppHandle) -> Result<(), String> {
+    browser::split_swap(&app);
+    Ok(())
+}
+
+// ------------------------------------------------------------------ search key (🔍 / Ctrl+K)
+
+/// On a VMA list page this opens the built-in VMA Search bar; elsewhere Ferro's own
+/// index & search panel.
+#[tauri::command]
+pub async fn page_search(app: AppHandle) -> Result<(), String> {
+    let tab = app.state::<AppState>().browser.lock().active_tab().cloned();
+    match tab {
+        Some(t) if is_http(&t.url) => {
+            let wv = app.get_webview(&t.label).ok_or("no tab")?;
+            let _ = wv.set_focus();
+            wv.eval(
+                "window.__ferroSearchKey ? window.__ferroSearchKey() : \
+                 window.__TAURI_INTERNALS__.invoke('content_shortcut',{action:'ferro-search',url:null})",
+            )
+            .map_err(err)
+        }
+        _ => {
+            browser::focus_ui(&app, "ferro-search");
+            Ok(())
+        }
+    }
+}
+
+// ------------------------------------------------------------------ clipboard history & shortcuts
+
+use crate::clips::{Clip, Shortcut};
+
+fn clips_changed(app: &AppHandle) -> Vec<Clip> {
+    let list = app.state::<AppState>().clips.list();
+    let _ = app.emit_to(browser::UI_LABEL, "clips", list.clone());
+    list
+}
+
+#[tauri::command]
+pub fn list_clips(state: State<'_, AppState>) -> Vec<Clip> {
+    state.clips.list()
+}
+
+#[tauri::command]
+pub async fn pin_clip(app: AppHandle, id: String, pinned: bool) -> Result<Vec<Clip>, String> {
+    app.state::<AppState>().clips.set_pinned(&id, pinned);
+    Ok(clips_changed(&app))
+}
+
+#[tauri::command]
+pub async fn delete_clip(app: AppHandle, id: String) -> Result<Vec<Clip>, String> {
+    app.state::<AppState>().clips.remove(&id);
+    Ok(clips_changed(&app))
+}
+
+#[tauri::command]
+pub async fn clear_clips(app: AppHandle) -> Result<Vec<Clip>, String> {
+    app.state::<AppState>().clips.clear_unpinned();
+    Ok(clips_changed(&app))
+}
+
+/// Add text to the history (None = whatever is on the Windows clipboard now).
+#[tauri::command]
+pub async fn add_clip(app: AppHandle, text: Option<String>) -> Result<Vec<Clip>, String> {
+    let (text, source) = match text {
+        Some(t) => (t, "manual"),
+        None => (
+            crate::clips::get_system_clipboard().ok_or("The clipboard has no text.")?,
+            "clipboard",
+        ),
+    };
+    app.state::<AppState>().clips.add(&text, source);
+    Ok(clips_changed(&app))
+}
+
+/// mode "copy": put on the Windows clipboard. mode "insert": also type it into the text
+/// box that has the cursor in the current tab.
+#[tauri::command]
+pub async fn use_text(app: AppHandle, text: String, mode: String) -> Result<(), String> {
+    crate::clips::set_system_clipboard(&text)?;
+    app.state::<AppState>().clips.is_new_clipboard_text(&text);
+    if mode == "insert" {
+        if let Some(wv) = browser::active_webview(&app) {
+            let _ = wv.set_focus();
+            let js = format!(
+                "window.__ferroInsert && window.__ferroInsert({})",
+                serde_json::to_string(&text).map_err(err)?
+            );
+            wv.eval(js).map_err(err)?;
+        }
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn get_shortcut_list(state: State<'_, AppState>) -> Vec<Shortcut> {
+    state.clips.shortcuts()
+}
+
+#[tauri::command]
+pub async fn save_shortcuts(
+    app: AppHandle,
+    shortcuts: Vec<Shortcut>,
+) -> Result<Vec<Shortcut>, String> {
+    Ok(app.state::<AppState>().clips.set_shortcuts(shortcuts))
+}
+
+// ------------------------------------------------------------------ LocalSend
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalSendInfo {
+    pub name: String,
+    pub port: u16,
+    pub running: bool,
+    pub devices: Vec<crate::localsend::Device>,
+}
+
+#[tauri::command]
+pub fn localsend_info(state: State<'_, AppState>) -> LocalSendInfo {
+    let ls = &state.localsend;
+    LocalSendInfo {
+        name: ls.alias.clone(),
+        port: *ls.port.lock(),
+        running: *ls.running.lock(),
+        devices: ls.device_list(),
+    }
+}
+
+#[tauri::command]
+pub async fn localsend_send(
+    app: AppHandle,
+    fingerprint: String,
+    text: String,
+) -> Result<String, String> {
+    if text.trim().is_empty() {
+        return Err("Nothing to send.".into());
+    }
+    crate::localsend::send_text(&app, &fingerprint, &text).await
+}
+
+/// Where Ferro keeps its data (shown in Settings so you know what to copy).
+#[tauri::command]
+pub fn data_location(state: State<'_, AppState>) -> serde_json::Value {
+    serde_json::json!({
+        "portable": state.dirs.portable.is_some(),
+        "folder": state.dirs.portable.clone().unwrap_or_else(|| state.dirs.config.clone()).to_string_lossy(),
+    })
 }

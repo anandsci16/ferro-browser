@@ -1,6 +1,6 @@
 [package]
 name = "ferro-browser"
-version = "0.1.0"
+version = "0.4.0"
 description = "Ferro - a fast Rust + Tauri browser for intranet work"
 edition = "2021"
 rust-version = "1.77"
@@ -39,7 +39,15 @@ zip = { version = ">=2.1, <2.6", default-features = false, features = ["deflate"
 quick-xml = "0.36"
 pdf-extract = "0.7"
 
-# Auto-login passwords live in the OS credential store (Windows Credential Manager)
+# Encrypted password vault (travels with portable copies)
+chacha20poly1305 = "0.10"
+# Clipboard history / LocalSend
+arboard = "3"
+tiny_http = "0.12"
+socket2 = { version = "0.5", features = ["all"] }
+if-addrs = "0.13"
+
+# Older versions kept passwords in the OS credential store; read once to migrate them
 [target.'cfg(windows)'.dependencies]
 keyring = { version = "3", features = ["windows-native"] }
 

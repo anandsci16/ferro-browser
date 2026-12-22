@@ -19,10 +19,63 @@ pub struct Dirs {
     pub data: PathBuf,
     pub cache: PathBuf,
     pub downloads: PathBuf,
+    /// WebView2 profile (cookies, cache, VMA Search index). None = Tauri's default.
+    pub webview: Option<PathBuf>,
+    /// Some(folder) when running portable (data next to ferro-browser.exe).
+    pub portable: Option<PathBuf>,
+}
+
+/// Portable mode: keep everything in a `FerroData` folder next to the exe, so copying the
+/// exe + folder to a USB stick carries settings, favourites, logins, history, index and
+/// saved copies to any PC. Installed copies (Program Files / AppData) keep using AppData,
+/// unless a FerroData folder was created next to them by hand.
+fn portable_root() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let dir = exe.parent()?.to_path_buf();
+    let root = dir.join("FerroData");
+    let lower = dir.to_string_lossy().to_ascii_lowercase();
+    let installed = lower.contains("\\program files") || lower.contains("\\appdata\\");
+    if installed && !root.exists() {
+        return None;
+    }
+    std::fs::create_dir_all(&root).ok()?;
+    let probe = root.join(".write-test");
+    std::fs::write(&probe, b"ok").ok()?;
+    let _ = std::fs::remove_file(&probe);
+    Some(root)
+}
+
+/// First portable start: bring settings, favourites, logins, history from AppData along.
+fn migrate_into_portable(
+    old_config: &std::path::Path,
+    old_data: &std::path::Path,
+    new_config: &std::path::Path,
+    new_data: &std::path::Path,
+) {
+    if new_config.join("settings.json").exists() || new_config.join("favorites.json").exists() {
+        return;
+    }
+    for f in [
+        "settings.json",
+        "favorites.json",
+        "logins.json",
+        "session.json",
+        "clipboard.json",
+        "shortcuts.json",
+    ] {
+        let _ = std::fs::copy(old_config.join(f), new_config.join(f));
+    }
+    for f in ["history.sqlite3", "snapshots.json"] {
+        let _ = std::fs::copy(old_data.join(f), new_data.join(f));
+    }
 }
 
 pub struct AppState {
     pub dirs: Dirs,
+    /// encrypted auto-login passwords (travels with portable copies)
+    pub vault: crate::vault::Vault,
+    pub clips: crate::clips::Clips,
+    pub localsend: std::sync::Arc<crate::localsend::LocalSend>,
     pub settings: RwLock<Settings>,
     /// WebView2 command-line flags used for every webview this session
     /// (all webviews must share identical flags, so changes apply after restart).
@@ -53,15 +106,30 @@ pub struct AppState {
 
 pub fn init(app: &AppHandle) -> Result<(), String> {
     let paths = app.path();
-    let config = paths.app_config_dir().map_err(|e| e.to_string())?;
-    let data = paths.app_data_dir().map_err(|e| e.to_string())?;
-    let cache = paths.app_cache_dir().map_err(|e| e.to_string())?;
+    let app_config = paths.app_config_dir().map_err(|e| e.to_string())?;
+    let app_data = paths.app_data_dir().map_err(|e| e.to_string())?;
+    let app_cache = paths.app_cache_dir().map_err(|e| e.to_string())?;
+    let portable = portable_root();
+    let (config, data, cache, webview) = match &portable {
+        Some(root) => (
+            root.join("config"),
+            root.join("data"),
+            root.join("cache"),
+            Some(root.join("WebView2")),
+        ),
+        None => (app_config.clone(), app_data.clone(), app_cache, None),
+    };
     let downloads = paths
         .download_dir()
         .unwrap_or_else(|_| data.join("downloads"));
     for d in [&config, &data, &cache, &downloads] {
         std::fs::create_dir_all(d).map_err(|e| format!("{}: {e}", d.display()))?;
     }
+    if portable.is_some() {
+        migrate_into_portable(&app_config, &app_data, &config, &data);
+    }
+    let vault = crate::vault::Vault::open(&config);
+    let clips = crate::clips::Clips::open(&config);
 
     let settings: Settings = load_json(&config.join("settings.json"));
     let favorites: Vec<Favorite> = load_json(&config.join("favorites.json"));
@@ -78,6 +146,10 @@ pub fn init(app: &AppHandle) -> Result<(), String> {
         .map_err(|e| e.to_string())?;
 
     let session_args = crate::browser::browser_args(&settings);
+    let localsend = std::sync::Arc::new(crate::localsend::LocalSend::new(
+        &config,
+        crate::settings::localsend_alias(&settings),
+    ));
     let snapshots = crate::snapshot::load_index(&data);
 
     app.manage(AppState {
@@ -86,7 +158,12 @@ pub fn init(app: &AppHandle) -> Result<(), String> {
             data,
             cache,
             downloads,
+            webview,
+            portable,
         },
+        vault,
+        clips,
+        localsend,
         settings: RwLock::new(settings),
         session_args,
         browser: Mutex::new(Browser::default()),

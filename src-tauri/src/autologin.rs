@@ -19,25 +19,49 @@ use tauri::{AppHandle, Emitter, Manager, Url, Webview};
 const SERVICE: &str = "FerroBrowser-AutoLogin";
 const AUTOFILL_JS: &str = include_str!("../scripts/autofill.js");
 
-pub fn set_password(id: &str, password: &str) -> Result<(), String> {
-    keyring::Entry::new(SERVICE, id)
-        .and_then(|e| e.set_password(password))
-        .map_err(|e| format!("credential store: {e}"))
+/// Passwords live in Ferro's encrypted vault (vault.rs), which travels with portable
+/// copies. Older versions used the Windows Credential Manager: those are moved over.
+pub fn set_password(app: &AppHandle, id: &str, password: &str) -> Result<(), String> {
+    app.state::<AppState>().vault.set(id, password)
 }
 
-pub fn get_password(id: &str) -> Option<String> {
+fn legacy_password(id: &str) -> Option<String> {
     keyring::Entry::new(SERVICE, id)
         .and_then(|e| e.get_password())
         .ok()
 }
 
-pub fn delete_password(id: &str) {
+pub fn get_password(app: &AppHandle, id: &str) -> Option<String> {
+    let st = app.state::<AppState>();
+    if let Some(p) = st.vault.get(id) {
+        return Some(p);
+    }
+    let p = legacy_password(id)?;
+    let _ = st.vault.set(id, &p);
+    Some(p)
+}
+
+pub fn delete_password(app: &AppHandle, id: &str) {
+    app.state::<AppState>().vault.remove(id);
     if let Ok(e) = keyring::Entry::new(SERVICE, id) {
         let _ = e.delete_credential();
     }
 }
 
-/// Same site (scheme + host + port) and a connection we are willing to put a password on.
+/// Move passwords saved by earlier versions into the vault (runs once at start-up).
+pub fn migrate_legacy(app: &AppHandle) {
+    let ids: Vec<String> = app
+        .state::<AppState>()
+        .logins
+        .read()
+        .iter()
+        .map(|l| l.id.clone())
+        .collect();
+    for id in ids {
+        let _ = get_password(app, &id);
+    }
+}
+
 pub fn login_matches(login: &SavedLogin, url: &Url, trusted: &[String]) -> bool {
     let Ok(prefix) = Url::parse(login.url_prefix.trim()) else {
         return false;
@@ -92,8 +116,8 @@ pub fn on_page_finished(app: &AppHandle, wv: &Webview, url: &Url) {
     let app = app.clone();
     let wv = wv.clone();
     tauri::async_runtime::spawn(async move {
-        let id = login.id.clone();
-        let password = tauri::async_runtime::spawn_blocking(move || get_password(&id))
+        let (id, app3) = (login.id.clone(), app.clone());
+        let password = tauri::async_runtime::spawn_blocking(move || get_password(&app3, &id))
             .await
             .ok()
             .flatten();
@@ -183,7 +207,8 @@ pub async fn offer(app: AppHandle, url: Url, offer: LoginOffer) {
     };
     if let Some(id) = &existing {
         let id = id.clone();
-        let current = tauri::async_runtime::spawn_blocking(move || get_password(&id))
+        let app3 = app.clone();
+        let current = tauri::async_runtime::spawn_blocking(move || get_password(&app3, &id))
             .await
             .ok()
             .flatten();
@@ -258,7 +283,8 @@ pub async fn resolve_offer(app: AppHandle, id: String, decision: String) -> Resu
             };
             let id = login_id.clone().unwrap_or_else(short_id);
             let (pw_id, pw) = (id.clone(), p.password.clone());
-            tauri::async_runtime::spawn_blocking(move || set_password(&pw_id, &pw))
+            let app3 = app.clone();
+            tauri::async_runtime::spawn_blocking(move || set_password(&app3, &pw_id, &pw))
                 .await
                 .map_err(|e| e.to_string())??;
             let snapshot = {

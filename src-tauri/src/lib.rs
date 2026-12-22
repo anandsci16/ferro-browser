@@ -10,6 +10,7 @@
 
 mod autologin;
 mod browser;
+mod clips;
 mod commands;
 mod content;
 mod docx;
@@ -18,11 +19,13 @@ mod extract;
 mod history;
 mod indexer;
 mod launcher;
+mod localsend;
 mod settings;
 mod sheets;
 mod snapshot;
 mod state;
 mod util;
+mod vault;
 mod viewer;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -69,6 +72,20 @@ pub fn run() {
             commands::crawl_tab,
             commands::find_in_page,
             commands::clear_snapshots,
+            commands::split_toggle,
+            commands::split_swap,
+            commands::page_search,
+            commands::list_clips,
+            commands::pin_clip,
+            commands::delete_clip,
+            commands::clear_clips,
+            commands::add_clip,
+            commands::use_text,
+            commands::get_shortcut_list,
+            commands::save_shortcuts,
+            commands::localsend_info,
+            commands::localsend_send,
+            commands::data_location,
             // called from web pages (see capabilities/content-remote.json)
             content::ingest_page,
             content::ingest_child,
@@ -79,10 +96,18 @@ pub fn run() {
             content::download_intent,
             content::snapshot_check,
             content::save_snapshot,
+            content::clip_add,
+            content::get_shortcuts,
         ])
         .setup(|app| {
             let handle = app.handle().clone();
             state::init(&handle)?;
+            {
+                let h = handle.clone();
+                std::thread::spawn(move || autologin::migrate_legacy(&h));
+            }
+            localsend::start(handle.clone());
+            clips::start_clipboard_watch(handle.clone());
             browser::init_window(&handle)?;
             Ok(())
         })

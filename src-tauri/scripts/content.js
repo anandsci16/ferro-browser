@@ -59,6 +59,8 @@
     var action = null;
     if (e.ctrlKey && !e.altKey && !e.metaKey) {
       if (e.shiftKey && k === 'tab') action = 'prev-tab';
+      else if (e.shiftKey && k === 'v') action = 'clipboard';
+      else if (!e.shiftKey && k === '\\') action = 'split';
       else if (!e.shiftKey) {
         if (k === 't') action = 'new-tab';
         else if (k === 'w') action = 'close-tab';
@@ -73,9 +75,133 @@
     if (action) {
       e.preventDefault();
       e.stopPropagation();
+      if (action === 'search' && window.__ferroSearchKey) { window.__ferroSearchKey(); return; }
       invoke('content_shortcut', { action: action, url: null }).catch(function () {});
     }
   }, true);
+
+  // ---------------------------------------------------------------- split view: clicking a pane makes it active
+  var lastFocusReport = 0;
+  function reportFocus() {
+    if (Date.now() - lastFocusReport < 400) return;
+    lastFocusReport = Date.now();
+    invoke('content_shortcut', { action: 'focus', url: null }).catch(function () {});
+  }
+  window.addEventListener('focus', reportFocus, true);
+  document.addEventListener('pointerdown', reportFocus, true);
+
+  // ---------------------------------------------------------------- clipboard history + shortcut words
+  // Hooked into this page and every same-origin frame inside it (VMA mail editors are often frames).
+  function isEditable(el) {
+    if (!el) return false;
+    if (el.isContentEditable) return true;
+    if (el.tagName === 'TEXTAREA') return !el.readOnly && !el.disabled;
+    if (el.tagName === 'INPUT') return /^(text|search|email|url|tel|)$/i.test(el.type || '') && !el.readOnly && !el.disabled;
+    return false;
+  }
+  // the element that really has the cursor, looking inside same-origin frames
+  function deepActive(doc) {
+    var el = doc.activeElement;
+    for (var i = 0; i < 5 && el && /^(IFRAME|FRAME)$/.test(el.tagName); i++) {
+      try { el = el.contentDocument.activeElement; } catch (e) { return null; }
+    }
+    if (el && el.tagName === 'BODY' && el.isContentEditable) return el;
+    return el;
+  }
+  function selectedText(doc) {
+    var el = doc.activeElement;
+    if (el && (el.tagName === 'TEXTAREA' || el.tagName === 'INPUT') && typeof el.selectionStart === 'number' &&
+        el.selectionEnd > el.selectionStart) {
+      return el.value.slice(el.selectionStart, el.selectionEnd);
+    }
+    var sel = doc.defaultView && doc.defaultView.getSelection();
+    return sel ? sel.toString() : '';
+  }
+  var SC = { list: [], at: 0 };
+  function loadShortcuts() {
+    if (Date.now() - SC.at < 20000) return;
+    SC.at = Date.now();
+    invoke('get_shortcuts', {}).then(function (l) { SC.list = l || []; }).catch(function () {});
+  }
+  function wordBefore(el, doc) {
+    if (el.isContentEditable) {
+      var sel = doc.defaultView.getSelection();
+      if (!sel || !sel.isCollapsed || !sel.anchorNode || sel.anchorNode.nodeType !== 3) return null;
+      var m = sel.anchorNode.textContent.slice(0, sel.anchorOffset).match(/(\S+)$/);
+      return m ? m[1] : null;
+    }
+    if (el.selectionStart !== el.selectionEnd) return null;
+    var m2 = el.value.slice(0, el.selectionStart).match(/(\S+)$/);
+    return m2 ? m2[1] : null;
+  }
+  function insertText(el, doc, text, eraseBefore) {
+    if (el.isContentEditable) {
+      var sel = doc.defaultView.getSelection();
+      for (var i = 0; i < (eraseBefore || 0); i++) sel.modify('extend', 'backward', 'character');
+      // keep line breaks in rich editors
+      if (/\n/.test(text) && doc.execCommand('insertHTML', false, text.split('\n').map(function (l) {
+        return l.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+      }).join('<br>'))) return true;
+      return doc.execCommand('insertText', false, text);
+    }
+    var end = el.selectionEnd, start = el.selectionStart - (eraseBefore || 0);
+    el.setRangeText(text, Math.max(0, start), end, 'end');
+    el.dispatchEvent(new Event('input', { bubbles: true }));
+    return true;
+  }
+  function hookDoc(doc) {
+    if (!doc || doc.__ferroHooked) return;
+    doc.__ferroHooked = true;
+    var onCopy = function () {
+      var t = selectedText(doc);
+      if (t && t.trim() && t.length <= 200000) invoke('clip_add', { text: t }).catch(function () {});
+    };
+    doc.addEventListener('copy', onCopy, true);
+    doc.addEventListener('cut', onCopy, true);
+    doc.addEventListener('focusin', function (e) { if (isEditable(e.target)) loadShortcuts(); }, true);
+    if (doc.body && doc.body.isContentEditable) loadShortcuts();
+    doc.addEventListener('keydown', function (e) {
+      if ((e.key !== ' ' && e.key !== 'Tab') || e.ctrlKey || e.altKey || e.metaKey || !SC.list.length) return;
+      var el = e.target;
+      if (!isEditable(el)) return;
+      var word = wordBefore(el, doc);
+      if (!word) return;
+      var hit = null;
+      for (var i = 0; i < SC.list.length && !hit; i++) if (SC.list[i].key === word) hit = SC.list[i];
+      for (var j = 0; j < SC.list.length && !hit; j++) if (SC.list[j].key.toLowerCase() === word.toLowerCase()) hit = SC.list[j];
+      if (!hit) return;
+      e.preventDefault();
+      e.stopPropagation();
+      insertText(el, doc, hit.text + (e.key === ' ' ? ' ' : ''), word.length);
+    }, true);
+  }
+  function hookFrames() {
+    hookDoc(document);
+    var frames = document.querySelectorAll('iframe,frame');
+    for (var i = 0; i < frames.length && i < 40; i++) {
+      try {
+        var d = frames[i].contentDocument;
+        if (d && d.readyState !== 'uninitialized') hookDoc(d);
+      } catch (e) { /* other site: not ours */ }
+    }
+  }
+  hookFrames();
+  document.addEventListener('DOMContentLoaded', hookFrames);
+  window.addEventListener('load', hookFrames);
+  // frames that appear or reload later (mail editors)
+  document.addEventListener('focusin', function (e) { if (/^(IFRAME|FRAME)$/.test(e.target.tagName)) hookFrames(); }, true);
+  document.addEventListener('load', function (e) { if (e.target && /^(IFRAME|FRAME)$/.test(e.target.tagName)) hookFrames(); }, true);
+  document.addEventListener('pointerdown', function () { setTimeout(hookFrames, 0); }, true);
+  window.__ferroHookFrames = hookFrames;
+
+  // Ferro's clipboard panel: "Paste into page" types the text where your cursor is.
+  window.__ferroInsert = function (text) {
+    hookFrames();
+    var el = deepActive(document);
+    if (!isEditable(el)) return false;
+    el.focus();
+    return insertText(el, el.ownerDocument, text, 0);
+  };
 
   // ---------------------------------------------------------------- links
   function isPathLink(h) {
@@ -164,6 +290,28 @@
   }
 
   if (!isWeb) return; // built-in pages: nothing below applies
+
+  // ---------------------------------------------------------------- VMA Search (built in)
+  // Your VMA Search v10.5 bookmarklet, shown automatically on VMA pages (Settings → VMA Search).
+  if (trusted) {
+    /*__FERRO_VMA__*/
+  }
+  var vmaAuto = !!(CFG.vmaAuto && hostIn(CFG.vmaHosts, location.hostname));
+  window.__ferroNoList = function (auto) {
+    if (!auto) invoke('content_shortcut', { action: 'ferro-search', url: null }).catch(function () {});
+  };
+  // 🔍 / Ctrl+K / Ctrl+E: VMA Search bar if this page has one, else Ferro's own search
+  window.__ferroSearchKey = function () {
+    if (window.__ferroVmaSearch) {
+      try { window.__ferroVmaSearch(false); return; } catch (e) {}
+    }
+    invoke('content_shortcut', { action: 'ferro-search', url: null }).catch(function () {});
+  };
+  function startVmaSearch() {
+    if (!vmaAuto || !window.__ferroVmaSearch || document.querySelector('input[type=password]')) return;
+    try { window.__ferroVmaSearch(true); } catch (e) {}
+  }
+  window.addEventListener('load', function () { setTimeout(startVmaSearch, 50); });
 
   // ---------------------------------------------------------------- attachment buttons
   // Every link to a file gets small  View · Save · Open  buttons:
@@ -446,7 +594,15 @@
       idle(function () {
         var dt = '';
         try { if (document.doctype) dt = new XMLSerializer().serializeToString(document.doctype); } catch (e) {}
-        var html = dt + document.documentElement.outerHTML;
+        var root = document.documentElement;
+        if (document.querySelector('[data-vds],[data-vds-hidden],[data-vds-fav]')) {
+          // VMA Search is filtering this page: save the unfiltered list
+          root = root.cloneNode(true);
+          Array.prototype.forEach.call(root.querySelectorAll('[data-vds-hidden]'), function (n) { n.removeAttribute('data-vds-hidden'); });
+          Array.prototype.forEach.call(root.querySelectorAll('mark[data-vds]'), function (n) { n.replaceWith(n.textContent); });
+          Array.prototype.forEach.call(root.querySelectorAll('[data-vds],[data-vds-fav],#vma-ds6-style'), function (n) { n.remove(); });
+        }
+        var html = dt + root.outerHTML;
         if (html.length > 60000000) return;
         invoke('save_snapshot', { title: document.title || '', html: html }).catch(function () {});
       }, 5000);

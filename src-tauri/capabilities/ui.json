@@ -38,6 +38,20 @@
     "allow-tab-index-info",
     "allow-crawl-tab",
     "allow-find-in-page",
-    "allow-clear-snapshots"
+    "allow-clear-snapshots",
+    "allow-split-toggle",
+    "allow-split-swap",
+    "allow-page-search",
+    "allow-list-clips",
+    "allow-pin-clip",
+    "allow-delete-clip",
+    "allow-clear-clips",
+    "allow-add-clip",
+    "allow-use-text",
+    "allow-get-shortcut-list",
+    "allow-save-shortcuts",
+    "allow-localsend-info",
+    "allow-localsend-send",
+    "allow-data-location"
   ]
 }

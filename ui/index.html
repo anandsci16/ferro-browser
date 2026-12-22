@@ -25,7 +25,9 @@
                placeholder="Search your pages, or type a URL, intranet name, \\server\share, C:\folder or a favourite keyword">
       </div>
       <button id="btn-star" class="icon" data-icon="star" title="Add to favourites (Ctrl+D)"></button>
-      <button id="btn-search" class="icon" data-icon="search" title="Index &amp; search this tab (Ctrl+K)"></button>
+      <button id="btn-split" class="icon" data-icon="split" title="Split view: open this page again side by side (Ctrl+\)"></button>
+      <button id="btn-clip" class="icon" data-icon="clip" title="Clipboard, shortcut words &amp; phone (Ctrl+Shift+V)"></button>
+      <button id="btn-search" class="icon" data-icon="search" title="Search (Ctrl+K): VMA Search on VMA pages, otherwise Ferro's index. Shift+click: Ferro's index"></button>
       <button id="btn-menu" class="icon" data-icon="gear" title="Favourites, auto-login & settings"></button>
     </div>
 
@@ -33,6 +35,9 @@
       <div id="favs"></div>
       <div id="toast" hidden></div>
     </div>
+
+    <!-- split view: one small navigation bar per pane (30px, only in split view) -->
+    <div id="splitbar" hidden></div>
   </div>
 
   <div id="overlay" hidden>
@@ -70,6 +75,19 @@
         <button class="close" data-close title="Close (Esc)">×</button>
       </div>
       <div id="settings-body"></div>
+    </section>
+
+    <!-- clipboard history / shortcut words / LocalSend -->
+    <section class="panel" data-panel="clip" hidden>
+      <div class="panel-head">
+        <nav id="clip-nav">
+          <button data-tab="clips">Clipboard</button>
+          <button data-tab="words">Shortcut words</button>
+          <button data-tab="phone">Phone (LocalSend)</button>
+        </nav>
+        <button class="close" data-close title="Close (Esc)">×</button>
+      </div>
+      <div id="clip-body"></div>
     </section>
 
     <!-- prompts: open folder / run program / save login -->

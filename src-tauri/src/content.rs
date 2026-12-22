@@ -19,6 +19,8 @@ use tauri::{AppHandle, Manager, Url, Webview};
 use tokio::sync::Semaphore;
 
 const CONTENT_JS: &str = include_str!("../scripts/content.js");
+/// The user's VMA Search v10.5 bookmarklet, built in (defines window.__ferroVmaSearch).
+const VMA_JS: &str = include_str!("../scripts/vma_search.js");
 const MAX_DOC_BYTES: usize = 15 * 1024 * 1024;
 
 /// Extensions never worth fetching for the index.
@@ -47,8 +49,12 @@ pub fn build_content_script(s: &Settings) -> String {
         "neverSave": s.never_save_hosts,
         "snapshots": s.snapshots_enabled,
         "snapMinMs": s.snapshot_min_load_ms,
+        "vmaAuto": s.vma_search_auto,
+        "vmaHosts": s.vma_search_hosts,
     });
-    CONTENT_JS.replace("__FERRO_CONFIG__", &cfg.to_string())
+    CONTENT_JS
+        .replace("__FERRO_CONFIG__", &cfg.to_string())
+        .replace("/*__FERRO_VMA__*/", VMA_JS)
 }
 
 fn page_url(webview: &Webview) -> Result<Url, String> {
@@ -498,6 +504,7 @@ pub async fn content_shortcut(
         return Ok(()); // hidden warm page: ignore
     }
     match action.as_str() {
+        "focus" => crate::browser::pane_focused(&app, &label),
         "new-tab" => {
             crate::browser::create_tab(&app, None, true)?;
         }
@@ -517,6 +524,9 @@ pub async fn content_shortcut(
         "focus-address" => crate::browser::focus_ui(&app, "focus-address"),
         "search" => crate::browser::focus_ui(&app, "search"),
         "add-favorite" => crate::browser::focus_ui(&app, "add-favorite"),
+        "ferro-search" => crate::browser::focus_ui(&app, "ferro-search"),
+        "clipboard" => crate::browser::focus_ui(&app, "clipboard"),
+        "split" => crate::browser::split_toggle(&app)?,
         "next-tab" => crate::browser::cycle_tab(&app, 1),
         "prev-tab" => crate::browser::cycle_tab(&app, -1),
         "open-tab" | "open-tab-bg" => {
@@ -619,4 +629,41 @@ pub async fn offer_save_login(
     let url = page_url(&webview)?;
     crate::autologin::offer(app, url, offer).await;
     Ok(())
+}
+
+// ------------------------------------------------------------------ clipboard & shortcut words
+
+/// Text copied inside a page goes into the clipboard history.
+#[tauri::command]
+pub async fn clip_add(app: AppHandle, webview: Webview, text: String) -> Result<(), String> {
+    let _ = webview; // any tab may report a copy; the text is only stored locally
+    if text.len() <= 200_000 {
+        app.state::<AppState>().clips.is_new_clipboard_text(&text);
+        crate::clips::add_and_notify(&app, &text, "page");
+    }
+    Ok(())
+}
+
+/// Shortcut words for the text box you are typing in. Only intranet pages get them
+/// (unless "on all sites" is switched on), so other websites can't read your texts.
+#[tauri::command]
+pub async fn get_shortcuts(
+    app: AppHandle,
+    webview: Webview,
+) -> Result<Vec<crate::clips::Shortcut>, String> {
+    let url = page_url(&webview)?;
+    let st = app.state::<AppState>();
+    let (all, trusted) = {
+        let s = st.settings.read();
+        (s.shortcuts_all_sites, s.trusted_hosts.clone())
+    };
+    let intranet = url
+        .host_str()
+        .map(|h| crate::util::is_intranet_host(h, &trusted))
+        .unwrap_or(false);
+    if all || intranet || is_app_url(url.as_str()) {
+        Ok(st.clips.shortcuts())
+    } else {
+        Ok(vec![])
+    }
 }
