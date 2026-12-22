@@ -888,3 +888,247 @@ pub fn data_location(state: State<'_, AppState>) -> serde_json::Value {
         "folder": state.dirs.portable.clone().unwrap_or_else(|| state.dirs.config.clone()).to_string_lossy(),
     })
 }
+
+// ------------------------------------------------------------------ Download all
+
+fn active_web_tab(app: &AppHandle) -> Result<(String, String), String> {
+    let t = app
+        .state::<AppState>()
+        .browser
+        .lock()
+        .active_tab()
+        .cloned()
+        .ok_or("no tab")?;
+    let url = t.snapshot_of.clone().unwrap_or(t.url.clone());
+    if !is_http(&t.url) || crate::util::is_app_url(&t.url) {
+        return Err("Open a web page first.".into());
+    }
+    Ok((t.label, url))
+}
+
+/// Collect the links of the current page; they arrive as a "dta-links" event.
+#[tauri::command]
+pub async fn dta_collect(app: AppHandle) -> Result<(), String> {
+    let (label, _) = active_web_tab(&app)?;
+    crate::bulk::request_links(&app, &label)
+}
+
+#[tauri::command]
+pub async fn dta_scan(app: AppHandle, pages: Vec<String>, referer: String) -> Result<(), String> {
+    tauri::async_runtime::spawn(crate::bulk::scan_pages(app, pages, referer));
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn dta_scan_cancel(app: AppHandle) -> Result<(), String> {
+    crate::bulk::cancel_scan(&app);
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn dta_start(
+    app: AppHandle,
+    items: Vec<crate::bulk::DtaRequest>,
+    opts: crate::bulk::DtaOptions,
+) -> Result<usize, String> {
+    {
+        // remember the choices for next time
+        let st = app.state::<AppState>();
+        let mut s = st.settings.write();
+        s.dta_mask = opts.mask.clone();
+        s.dta_conflict = opts.conflict.clone();
+        s.dta_concurrency = opts.concurrency;
+        let snapshot = s.clone();
+        drop(s);
+        let _ = save_json(&st.dirs.config.join("settings.json"), &snapshot);
+    }
+    Ok(crate::bulk::add_jobs(&app, items, opts))
+}
+
+#[tauri::command]
+pub fn dta_list(state: State<'_, AppState>) -> Vec<crate::bulk::JobView> {
+    state.dta.list()
+}
+
+#[tauri::command]
+pub async fn dta_control(app: AppHandle, action: String, ids: Vec<u64>) -> Result<(), String> {
+    crate::bulk::control(&app, &action, &ids);
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn pick_folder(app: AppHandle, start: Option<String>) -> Result<Option<String>, String> {
+    tauri::async_runtime::spawn_blocking(move || crate::bulk::pick_folder(&app, start))
+        .await
+        .map_err(err)
+}
+
+// ------------------------------------------------------------------ ScrapBook
+
+use crate::scrapbook::{CaptureOptions, ScrapItem};
+
+#[tauri::command]
+pub fn scrap_list(state: State<'_, AppState>) -> Vec<ScrapItem> {
+    state.scrap.list()
+}
+
+#[tauri::command]
+pub async fn scrap_capture(app: AppHandle, opts: CaptureOptions) -> Result<ScrapItem, String> {
+    let (label, url) = active_web_tab(&app)?;
+    crate::scrapbook::capture(&app, &label, &url, opts).await
+}
+
+#[tauri::command]
+pub async fn scrap_new_folder(
+    app: AppHandle,
+    title: String,
+    parent: String,
+) -> Result<Vec<ScrapItem>, String> {
+    let st = app.state::<AppState>();
+    st.scrap.new_folder(&title, &parent);
+    Ok(st.scrap.list())
+}
+
+#[tauri::command]
+pub async fn scrap_new_note(
+    app: AppHandle,
+    title: String,
+    parent: String,
+    notes: String,
+) -> Result<Vec<ScrapItem>, String> {
+    let st = app.state::<AppState>();
+    st.scrap.new_note(&title, &parent, &notes);
+    Ok(st.scrap.list())
+}
+
+#[tauri::command]
+pub async fn scrap_update(
+    app: AppHandle,
+    id: String,
+    title: Option<String>,
+    notes: Option<String>,
+    parent: Option<String>,
+) -> Result<Vec<ScrapItem>, String> {
+    let st = app.state::<AppState>();
+    st.scrap.update(&id, title, notes, parent)?;
+    Ok(st.scrap.list())
+}
+
+#[tauri::command]
+pub async fn scrap_delete(app: AppHandle, id: String) -> Result<Vec<ScrapItem>, String> {
+    let st = app.state::<AppState>();
+    st.scrap.delete(&id);
+    Ok(st.scrap.list())
+}
+
+#[tauri::command]
+pub async fn scrap_open(app: AppHandle, id: String) -> Result<(), String> {
+    if !id.chars().all(|c| c.is_ascii_alphanumeric()) {
+        return Err("bad id".into());
+    }
+    let url = crate::viewer::doc_url(&format!("scrap/{id}/index.html"));
+    browser::open_url(&app, &url, true).await
+}
+
+#[tauri::command]
+pub fn scrap_search(state: State<'_, AppState>, query: String) -> Vec<serde_json::Value> {
+    state.scrap.search(&query)
+}
+
+#[tauri::command]
+pub async fn scrap_reveal(app: AppHandle, id: String) -> Result<(), String> {
+    let dir = app
+        .state::<AppState>()
+        .scrap
+        .item_dir(&id)
+        .ok_or("bad id")?;
+    let target = if dir.join("index.html").exists() {
+        dir.join("index.html")
+    } else {
+        dir
+    };
+    crate::launcher::reveal(&target);
+    Ok(())
+}
+
+// ------------------------------------------------------------------ offline AI
+
+#[tauri::command]
+pub async fn ai_status(app: AppHandle) -> Result<crate::ai::AiStatus, String> {
+    Ok(crate::ai::status(&app).await)
+}
+
+/// path None = ask with a folder dialog
+#[tauri::command]
+pub async fn ai_link_folder(app: AppHandle, path: Option<String>) -> Result<String, String> {
+    let path = match path {
+        Some(p) => Some(p),
+        None => {
+            let a = app.clone();
+            let start = app.state::<AppState>().settings.read().ai_folder.clone();
+            tauri::async_runtime::spawn_blocking(move || {
+                crate::bulk::pick_folder(&a, Some(start).filter(|s| !s.is_empty()))
+            })
+            .await
+            .map_err(err)?
+        }
+    };
+    let Some(path) = path else {
+        return Ok(String::new());
+    };
+    let msg = crate::ai::link_folder(&app, &path)?;
+    if !crate::ai::status(&app).await.running {
+        let _ = crate::ai::start_server(&app);
+    }
+    Ok(msg)
+}
+
+#[tauri::command]
+pub async fn ai_start(app: AppHandle) -> Result<(), String> {
+    crate::ai::start_server(&app)
+}
+
+#[tauri::command]
+pub async fn ai_import(app: AppHandle) -> Result<(), String> {
+    crate::ai::run_import(&app)
+}
+
+#[tauri::command]
+pub async fn ai_set_model(app: AppHandle, model: String) -> Result<(), String> {
+    let st = app.state::<AppState>();
+    let snapshot = {
+        let mut s = st.settings.write();
+        s.ai_model = model;
+        s.clone()
+    };
+    save_json(&st.dirs.config.join("settings.json"), &snapshot).map_err(err)
+}
+
+#[tauri::command]
+pub async fn ai_preload(app: AppHandle) -> Result<(), String> {
+    tauri::async_runtime::spawn(async move { crate::ai::preload(&app).await });
+    Ok(())
+}
+
+/// Read the text box you're in (or the selection) from the current tab: "ai-source" event.
+#[tauri::command]
+pub async fn ai_grab(app: AppHandle) -> Result<(), String> {
+    crate::ai::grab(&app)
+}
+
+#[tauri::command]
+pub async fn ai_run(app: AppHandle, req: crate::ai::AiRequest) -> Result<(), String> {
+    tauri::async_runtime::spawn(crate::ai::run(app, req));
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn ai_stop(app: AppHandle) -> Result<(), String> {
+    crate::ai::stop(&app);
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn ai_apply(app: AppHandle, text: String) -> Result<(), String> {
+    crate::ai::apply(&app, &text)
+}

@@ -240,7 +240,7 @@ fn strip_event_handlers(html: &str) -> String {
 }
 
 /// Insert `insert` right after the opening <`tag` ...> (or at the start if absent).
-fn insert_after_open(html: &str, tag: &str, insert: &str) -> String {
+pub fn insert_after_open(html: &str, tag: &str, insert: &str) -> String {
     let lower = html.to_ascii_lowercase();
     let open = format!("<{tag}");
     let mut search = 0;

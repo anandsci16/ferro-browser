@@ -505,6 +505,9 @@ pub async fn content_shortcut(
     }
     match action.as_str() {
         "focus" => crate::browser::pane_focused(&app, &label),
+        "ai" => crate::browser::focus_ui(&app, "ai"),
+        "download-all" => crate::browser::focus_ui(&app, "download-all"),
+        "scrap-capture" => crate::browser::focus_ui(&app, "scrap-capture"),
         "attach-ok" | "attach-one" | "attach-none" => {
             use tauri::Emitter;
             let message = match action.as_str() {
@@ -679,4 +682,45 @@ pub async fn get_shortcuts(
     } else {
         Ok(vec![])
     }
+}
+
+// ------------------------------------------------------------------ answers Ferro asked a page for
+
+/// Download all: the links of this page.
+#[tauri::command]
+pub async fn dta_page_links(
+    app: AppHandle,
+    webview: Webview,
+    nonce: String,
+    page: serde_json::Value,
+) -> Result<(), String> {
+    let url = page_url(&webview)?;
+    crate::bulk::page_links(&app, webview.label(), url.as_str(), &nonce, page);
+    Ok(())
+}
+
+/// ScrapBook: the page, serialised.
+#[tauri::command]
+pub async fn scrap_page_data(
+    app: AppHandle,
+    webview: Webview,
+    nonce: String,
+    page: serde_json::Value,
+) -> Result<(), String> {
+    crate::scrapbook::page_data(&app, webview.label(), &nonce, page);
+    Ok(())
+}
+
+/// AI: the text box / selection.
+#[tauri::command]
+pub async fn ai_source(
+    app: AppHandle,
+    webview: Webview,
+    nonce: String,
+    text: String,
+    kind: String,
+    editable: bool,
+) -> Result<(), String> {
+    crate::ai::source(&app, webview.label(), &nonce, text, kind, editable);
+    Ok(())
 }

@@ -12,6 +12,9 @@ const S = {
   settingsTab: 'favorites', favDraft: [], logins: [], editingLogin: null,
   split: null, clipTab: 'clips', clips: [], words: [], wordsDraft: null, devices: [], ls: null,
   clipFilter: '', sendTo: null, dataFolder: null, hotspot: null, hotspotBusy: false, received: [],
+  dta: { tab: 'pick', page: null, links: [], checked: new Set(), groups: new Set(['docs', 'sheets', 'archives']), fast: '', sameSite: false, showAll: false, scan: null, jobs: [], folder: '', sub: '', loading: false },
+  scrap: { tab: 'library', items: [], open: new Set(), edit: null, query: '', results: null, busy: null, opts: { folder: '', selection: false, depth: 0, sameSite: true, maxPages: 30, title: '' } },
+  ai: { tab: 'write', status: null, source: '', sourceKind: '', editable: false, out: '', busy: false, id: 0, lastMode: '', instr: '', chat: [], chatInput: '' },
 };
 
 const $ = (q, root = document) => root.querySelector(q);
@@ -61,6 +64,9 @@ const ICONS = {
   clip: '<rect x="6" y="4" width="12" height="17" rx="2"/><path d="M9 4V3h6v1M9 10h6M9 14h6"/>',
   swap: '<path d="M7 7h13l-4-4M17 17H4l4 4"/>',
   phone: '<rect x="7" y="2" width="10" height="20" rx="2"/><path d="M11 18h2"/>',
+  download: '<path d="M12 3v12M7 10l5 5 5-5"/><path d="M4 17v3h16v-3"/>',
+  book: '<path d="M4 4h6a3 3 0 0 1 3 3v13a2 2 0 0 0-2-2H4z"/><path d="M20 4h-5a2 2 0 0 0-2 2"/><path d="M20 4v14h-5"/>',
+  sparkle: '<path d="M12 3l1.8 4.7L18.5 9.5l-4.7 1.8L12 16l-1.8-4.7L5.5 9.5l4.7-1.8z"/><path d="M19 15l.8 2.2L22 18l-2.2.8L19 21l-.8-2.2L16 18l2.2-.8z"/>',
 };
 function icon(name) {
   return h('span', {
@@ -696,6 +702,483 @@ function renderPhone(body) {
       h('button', { class: 'btn primary', text: 'Send', disabled: !devs.length, onclick: () => sendToPhone(box.value) })));
 }
 
+// ------------------------------------------------------------------ shared helpers
+
+// append / replace children, skipping null (no stray "null" text)
+const put = (el, ...kids) => el.append(...kids.flat(Infinity).filter((k) => k !== null && k !== undefined && k !== false));
+const swap = (el, ...kids) => { el.replaceChildren(); put(el, ...kids); };
+const hostOf = (u) => { try { return new URL(u).hostname; } catch (e) { return ''; } };
+const safeName = (s) => (s || '').replace(/[<>:"/\\|?*\u0000-\u001f]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 60);
+const fmtBytes = (n) => (n >= 1073741824 ? (n / 1073741824).toFixed(2) + ' GB' : n >= 1048576 ? (n / 1048576).toFixed(1) + ' MB' : n >= 1024 ? Math.round(n / 1024) + ' KB' : (n || 0) + ' B');
+function soon(fn) { let t = 0; return () => { if (!t) t = setTimeout(() => { t = 0; fn(); }, 150); }; }
+const fileOf = (u) => { try { const p = new URL(u).pathname.split('/').filter(Boolean); return decodeURIComponent(p[p.length - 1] || new URL(u).hostname); } catch (e) { return u; } };
+const extOf = (u) => { const f = fileOf(u); const i = f.lastIndexOf('.'); return i > 0 ? f.slice(i + 1).toLowerCase().slice(0, 6) : ''; };
+
+// ------------------------------------------------------------------ Download all (DownThemAll-style)
+
+const DTA_GROUPS = [
+  ['docs', 'Documents', ['pdf', 'doc', 'docx', 'odt', 'rtf', 'txt', 'ppt', 'pptx', 'msg', 'eml', 'xml']],
+  ['sheets', 'Spreadsheets', ['xls', 'xlsx', 'xlsm', 'csv', 'ods']],
+  ['images', 'Pictures', ['jpg', 'jpeg', 'png', 'gif', 'bmp', 'webp', 'tif', 'tiff', 'svg', 'heic']],
+  ['archives', 'Archives', ['zip', 'rar', '7z', 'gz', 'tar']],
+  ['media', 'Audio / video', ['mp4', 'mp3', 'avi', 'mov', 'wmv', 'wav', 'm4a']],
+  ['programs', 'Programs', ['exe', 'msi']],
+  ['pages', 'Web pages', ['htm', 'html', 'jsp', 'asp', 'aspx', 'php', '']],
+];
+const renderDtaSoon = soon(() => renderDta());
+
+function linkGroup(l) {
+  const e = extOf(l.url);
+  for (const [id, , exts] of DTA_GROUPS) if (exts.includes(e)) return id;
+  return l.kind === 'image' ? 'images' : l.kind === 'media' ? 'media' : 'other';
+}
+function fastMatch(l) {
+  const f = S.dta.fast.trim();
+  if (!f) return true;
+  const hay = (l.url + ' ' + (l.text || '')).toLowerCase();
+  if (f.startsWith('/') && f.lastIndexOf('/') > 0) {
+    try { return new RegExp(f.slice(1, f.lastIndexOf('/')), f.slice(f.lastIndexOf('/') + 1) || 'i').test(l.url + ' ' + l.text); } catch (e) { return false; }
+  }
+  return f.split(',').map((x) => x.trim().toLowerCase()).filter(Boolean).some((w) => {
+    if (w.includes('*') || w.includes('?')) {
+      const re = new RegExp('^' + w.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*').replace(/\?/g, '.') + '$', 'i');
+      return re.test(fileOf(l.url)) || re.test(l.url);
+    }
+    return hay.includes(w);
+  });
+}
+function matchesDta(l) {
+  const d = S.dta;
+  if (d.sameSite && d.page && hostOf(l.url) !== hostOf(d.page.url)) return false;
+  // the fast filter, when used, decides on its own (like DownThemAll)
+  if (d.fast.trim()) return fastMatch(l);
+  return d.groups.has(linkGroup(l));
+}
+function applyDtaFilters() {
+  const d = S.dta;
+  d.checked = new Set(d.links.filter(matchesDta).map((l) => l.url));
+}
+function updateDtaBadge() {
+  const active = S.dta.jobs.filter((j) => j.state === 'running' || j.state === 'queued').length;
+  const c = $('#dta-count');
+  if (c) c.textContent = S.dta.jobs.length ? `(${active ? active + ' active' : S.dta.jobs.length})` : '';
+  $('#btn-dta').classList.toggle('on', active > 0);
+}
+
+async function openDta(tab) {
+  const d = S.dta;
+  d.tab = tab || 'pick';
+  await openOverlay('dta');
+  if (!d.folder && S.settings) d.folder = S.settings.dtaFolder || '';
+  d.jobs = await invoke('dta_list').catch(() => d.jobs);
+  updateDtaBadge();
+  if (d.tab === 'pick') {
+    d.loading = true; d.links = []; d.page = null; d.scan = null;
+    renderDta();
+    invoke('dta_collect').catch((e) => { d.loading = false; d.err = String(e); renderDta(); });
+  } else renderDta();
+}
+
+function renderDta() {
+  const d = S.dta;
+  document.querySelectorAll('#dta-nav button').forEach((b) => b.classList.toggle('on', b.dataset.tab === d.tab));
+  const body = h('div');
+  $('#dta-body').replaceChildren(body);
+  if (d.tab === 'queue') return renderDtaQueue(body);
+  if (d.loading) { put(body, h('p', { class: 'note', text: 'Reading the links on this page…' })); return; }
+  if (!d.page) { put(body, h('p', { class: 'note', text: d.err || 'Open a web page first, then press ⬇ (Ctrl+Shift+D).' })); d.err = ''; return; }
+  const sel = d.links.filter((l) => d.checked.has(l.url)).length;
+  const counts = {};
+  for (const l of d.links) { const g = linkGroup(l); counts[g] = (counts[g] || 0) + 1; }
+  const chip = (id, label) => h('button', {
+    class: 'chip' + (d.groups.has(id) ? ' on' : ''), text: `${label} ${counts[id] || 0}`,
+    onclick: () => { d.groups.has(id) ? d.groups.delete(id) : d.groups.add(id); applyDtaFilters(); renderDta(); },
+  });
+  const fast = h('input', {
+    class: 'big-input', style: 'height:36px;font-size:14px', placeholder: 'Fast filter: words, *.pdf, *report*  or /regex/   (commas = any of them)', value: d.fast, spellcheck: 'false',
+    oninput: (e) => { d.fast = e.target.value; applyDtaFilters(); renderListOnly(); count.textContent = `${d.links.filter((x) => d.checked.has(x.url)).length} selected`; },
+  });
+  const list = h('div', { class: 'dta-list' });
+  const renderListOnly = () => {
+    const rows = d.links.filter((l) => d.showAll || matchesDta(l) || d.checked.has(l.url));
+    swap(list, ...rows.slice(0, 3000).map((l) => {
+      const on = d.checked.has(l.url);
+      return h('label', { class: 'dta-row' + (on ? '' : ' off') },
+        h('input', { type: 'checkbox', checked: on, onchange: (e) => { e.target.checked ? d.checked.add(l.url) : d.checked.delete(l.url); e.target.closest('.dta-row').classList.toggle('off', !e.target.checked); count.textContent = `${d.links.filter((x) => d.checked.has(x.url)).length} selected`; } }),
+        h('div', { class: 'dta-name', title: l.url },
+          h('b', { text: fileOf(l.url) + (l.text && l.text !== fileOf(l.url) ? '  —  ' + l.text : '') }),
+          h('span', { class: 'muted', text: l.foundOn ? `in ${fileOf(l.foundOn)} · ${l.url}` : l.url })),
+        h('span', { class: 'ext', text: extOf(l.url) || l.kind }));
+    }), rows.length > 3000 ? h('p', { class: 'note', style: 'padding:8px', text: `…and ${rows.length - 3000} more (narrow the filter to see them)` }) : null);
+    if (!rows.length) list.append(h('p', { class: 'note', style: 'padding:10px', text: 'Nothing matches. Tick other types, or “Show all links”.' }));
+  };
+  const count = h('b', { text: `${sel} selected` });
+  const pages = d.links.filter((l) => l.kind === 'link' && linkGroup(l) === 'pages' && (!d.sameSite || hostOf(l.url) === hostOf(d.page.url)) && !l.foundOn);
+  const mask = h('input', { value: (S.settings && S.settings.dtaMask) || '*name*.*ext*', spellcheck: 'false', title: '*name* *ext* *text* (link text) *title* (page title) *num* *date* *host* *subdirs* *flatsubdirs* — use \\ for sub-folders' });
+  const sub = h('input', { value: d.sub, placeholder: '(none)', oninput: (e) => { d.sub = e.target.value; } });
+  const folder = h('input', { value: d.folder, placeholder: 'Downloads folder', oninput: (e) => { d.folder = e.target.value; } });
+  const conflict = h('select', null, ...[['rename', 'Add (2), (3)…'], ['skip', 'Skip it'], ['overwrite', 'Overwrite']].map(([v, t]) => h('option', { value: v, text: t, selected: ((S.settings && S.settings.dtaConflict) || 'rename') === v })));
+  const conc = h('input', { type: 'number', min: '1', max: '10', value: String((S.settings && S.settings.dtaConcurrency) || 4) });
+  put(body, 
+    h('div', { class: 'muted', text: `${d.page.title || ''}  ·  ${d.links.length} links found` }),
+    h('div', { class: 'chips' }, ...DTA_GROUPS.map(([id, label]) => chip(id, label)), counts.other ? chip('other', 'Other') : null),
+    fast,
+    h('div', { class: 'toolbar-row', style: 'margin-top:8px' },
+      count,
+      h('button', { class: 'btn', text: 'All', onclick: () => { rowsNow().forEach((l) => d.checked.add(l.url)); renderDta(); } }),
+      h('button', { class: 'btn', text: 'None', onclick: () => { d.checked.clear(); renderDta(); } }),
+      h('button', { class: 'btn', text: 'Invert', onclick: () => { rowsNow().forEach((l) => (d.checked.has(l.url) ? d.checked.delete(l.url) : d.checked.add(l.url))); renderDta(); } }),
+      h('label', { class: 'muted' }, h('input', { type: 'checkbox', checked: d.sameSite, onchange: (e) => { d.sameSite = e.target.checked; applyDtaFilters(); renderDta(); } }), ' only this site'),
+      h('label', { class: 'muted' }, h('input', { type: 'checkbox', checked: d.showAll, onchange: (e) => { d.showAll = e.target.checked; renderDta(); } }), ' show all links'),
+      h('span', { style: 'flex:1' }),
+      d.scan && d.scan.running
+        ? h('span', null, h('span', { class: 'muted', text: `Looking inside pages ${d.scan.done}/${d.scan.total}… ` }), h('button', { class: 'btn', text: 'Stop', onclick: () => invoke('dta_scan_cancel').then(() => { d.scan.running = false; renderDta(); }) }))
+        : h('button', {
+          class: 'btn', text: `🔎 Look inside linked pages (${pages.length})`, disabled: !pages.length,
+          title: 'Opens each linked page in the background (one level down) and adds its attachments to this list',
+          onclick: () => { d.scan = { done: 0, total: pages.length, running: true }; invoke('dta_scan', { pages: pages.map((p) => p.url), referer: d.page.url }).catch(fail); renderDta(); },
+        })),
+    d.scan && d.scan.total ? h('div', { class: 'prog' }, h('i', { style: `width:${Math.round(100 * d.scan.done / Math.max(1, d.scan.total))}%` })) : null,
+    list,
+    h('div', { class: 'opts' },
+      h('label', null, 'Save in folder', h('div', { class: 'folder-pick' }, folder,
+        h('button', { class: 'btn', text: '…', title: 'Choose folder', onclick: async () => { const p = await invoke('pick_folder', { start: d.folder || null }).catch(() => null); if (p) { d.folder = p; folder.value = p; } } }))),
+      h('label', null, 'Sub-folder (page name)', sub),
+      h('label', null, 'Rename mask', mask),
+      h('label', null, 'If the file exists', conflict),
+      h('label', null, 'Downloads at the same time', conc)),
+    h('div', { class: 'toolbar-row' },
+      h('span', { class: 'note', style: 'margin:0', text: 'Ferro downloads with your browser sign-in, continues paused or broken downloads, and keeps going while you browse.' }),
+      h('span', { style: 'flex:1' }),
+      h('button', {
+        class: 'btn primary', text: `⬇ Download ${sel} file${sel === 1 ? '' : 's'}`, disabled: !sel,
+        onclick: async () => {
+          const items = d.links.filter((l) => d.checked.has(l.url)).map((l) => ({ url: l.url, text: l.text || '', title: d.page.title || '', referer: l.foundOn || d.page.url }));
+          const m = mask.value.trim() || '*name*.*ext*';
+          const opts = { folder: d.folder.trim(), mask: d.sub.trim() ? `${safeName(d.sub)}\\${m}` : m, conflict: conflict.value, concurrency: Math.max(1, Math.min(10, parseInt(conc.value || '4', 10))) };
+          try {
+            const n = await invoke('dta_start', { items, opts });
+            if (S.settings) { S.settings.dtaMask = m; S.settings.dtaConflict = opts.conflict; S.settings.dtaConcurrency = opts.concurrency; }
+            toast(`⬇ ${n} download${n === 1 ? '' : 's'} added`);
+            d.tab = 'queue'; renderDta();
+          } catch (e) { fail(e); }
+        },
+      })));
+  const rowsNow = () => d.links.filter((l) => d.showAll || matchesDta(l) || d.checked.has(l.url));
+  renderListOnly();
+}
+
+function renderDtaQueue(body) {
+  const d = S.dta;
+  const ctl = (action, ids) => invoke('dta_control', { action, ids: ids || [] }).then(() => invoke('dta_list')).then((j) => { d.jobs = j; updateDtaBadge(); renderDta(); }).catch(fail);
+  const totalGot = d.jobs.reduce((a, j) => a + (j.got || 0), 0);
+  const speed = d.jobs.reduce((a, j) => a + (j.speed || 0), 0);
+  const counts = (st) => d.jobs.filter((j) => j.state === st).length;
+  const firstPath = (d.jobs.find((j) => j.path) || {}).path;
+  put(body, 
+    h('div', { class: 'toolbar-row', style: 'margin-top:0' },
+      h('b', { text: `${counts('done')} done · ${counts('running')} running · ${counts('queued')} waiting · ${counts('paused')} paused · ${counts('failed')} failed` }),
+      h('span', { class: 'muted', text: `${fmtBytes(totalGot)}${speed ? ' · ' + fmtBytes(speed) + '/s' : ''}` }),
+      h('span', { style: 'flex:1' }),
+      h('button', { class: 'btn', text: '⏸ Pause all', onclick: () => ctl('pause') }),
+      h('button', { class: 'btn', text: '▶ Resume all', onclick: () => ctl('resume') }),
+      h('button', { class: 'btn', text: '↻ Retry failed', onclick: () => ctl('retry', d.jobs.filter((j) => j.state === 'failed').map((j) => j.id)) }),
+      h('button', { class: 'btn', text: 'Clear finished', onclick: () => ctl('remove', d.jobs.filter((j) => j.state === 'done' || j.state === 'skipped').map((j) => j.id)) }),
+      firstPath ? h('button', { class: 'btn', text: '📂 Folder', onclick: () => invoke('reveal_path', { path: firstPath }) }) : null),
+    d.jobs.length ? null : h('p', { class: 'note', text: 'No downloads yet. Use “Download all — choose” on a page.' }),
+    h('div', { class: 'dta-list', style: 'max-height:calc(100vh - 230px)' }, ...d.jobs.slice().reverse().slice(0, 1500).map((j) => {
+      const pct = j.total ? Math.min(100, Math.round(100 * j.got / j.total)) : (j.state === 'done' ? 100 : 0);
+      const label = { queued: 'waiting', running: j.total ? `${pct}% · ${fmtBytes(j.got)} of ${fmtBytes(j.total)}` : fmtBytes(j.got), paused: `paused · ${fmtBytes(j.got)}`, done: `done · ${fmtBytes(j.got)}`, failed: 'failed', skipped: 'skipped (exists)', cancelled: 'cancelled' }[j.state];
+      return h('div', { class: 'job ' + j.state },
+        h('div', { class: 'dta-name', title: j.url + (j.path ? '\n→ ' + j.path : '') },
+          h('b', { text: j.name || fileOf(j.url) }),
+          h('span', { class: 'muted ' + (j.error ? 'st-failed' : ''), text: j.error || j.path || j.url }),
+          h('div', { class: 'bar' }, h('i', { style: `width:${pct}%` }))),
+        h('span', { class: 'muted st-' + j.state, text: label + (j.state === 'running' && j.speed ? ` · ${fmtBytes(j.speed)}/s` : '') }),
+        h('div', { class: 'acts' },
+          j.state === 'running' || j.state === 'queued' ? h('button', { class: 'chip', text: '⏸', title: 'Pause', onclick: () => ctl('pause', [j.id]) }) : null,
+          j.state === 'paused' ? h('button', { class: 'chip', text: '▶', title: 'Resume', onclick: () => ctl('resume', [j.id]) }) : null,
+          j.state === 'failed' || j.state === 'cancelled' ? h('button', { class: 'chip', text: '↻ Retry', onclick: () => ctl('retry', [j.id]) }) : null,
+          j.state === 'done' ? h('button', { class: 'chip', text: 'Open', onclick: () => invoke('open_path', { path: j.path }).catch(fail) }) : null,
+          j.path ? h('button', { class: 'chip', text: '📂', title: 'Show in folder', onclick: () => invoke('reveal_path', { path: j.path }) }) : null,
+          ['queued', 'running', 'paused'].includes(j.state) ? h('button', { class: 'chip danger', text: '✕', title: 'Cancel', onclick: () => ctl('cancel', [j.id]) }) : null));
+    })));
+}
+
+// ------------------------------------------------------------------ ScrapBook
+
+async function openScrap(tab) {
+  const sc = S.scrap;
+  sc.tab = tab || sc.tab;
+  await openOverlay('scrap');
+  sc.items = await invoke('scrap_list').catch(() => sc.items);
+  if (sc.tab === 'capture') {
+    const t = activeTab();
+    sc.opts.title = t ? tabTitle(t) : '';
+  }
+  renderScrap();
+}
+
+async function quickCapture() {
+  const t = activeTab();
+  if (!t || !/^https?:/.test(t.url) || /\.localhost/.test(t.url)) { toast('Open a web page first, then Ctrl+Shift+S saves it to the ScrapBook.'); return; }
+  toast('📚 Saving this page to the ScrapBook…');
+  try {
+    await invoke('scrap_capture', { opts: { ...S.scrap.opts, selection: false, depth: 0, title: '' } });
+  } catch (e) { fail(e); }
+}
+
+function folderOptions(selected, exclude) {
+  const sc = S.scrap;
+  const out = [h('option', { value: '', text: '(top level)', selected: !selected })];
+  const walk = (parent, depth) => {
+    sc.items.filter((i) => i.kind === 'folder' && i.parent === parent && i.id !== exclude)
+      .sort((a, b) => a.title.localeCompare(b.title))
+      .forEach((f) => { out.push(h('option', { value: f.id, text: '\u00a0\u00a0'.repeat(depth) + '📁 ' + f.title, selected: f.id === selected })); walk(f.id, depth + 1); });
+  };
+  walk('', 1);
+  return out;
+}
+
+function renderScrap() {
+  const sc = S.scrap;
+  document.querySelectorAll('#scrap-nav button').forEach((b) => b.classList.toggle('on', b.dataset.tab === sc.tab));
+  const body = h('div');
+  $('#scrap-body').replaceChildren(body);
+  if (sc.busy) {
+    const b = sc.busy;
+    put(body, h('div', { class: 'card' }, h('b', { text: `Capturing… ${b.done} of ${b.total}` }), h('div', { class: 'muted', text: b.current }),
+      h('div', { class: 'prog' }, h('i', { style: `width:${Math.round(100 * b.done / Math.max(1, b.total))}%` }))));
+  }
+  if (sc.tab === 'capture') return renderScrapCapture(body);
+  const search = h('input', {
+    class: 'big-input', placeholder: 'Search the ScrapBook: titles, notes and the text of saved pages', value: sc.query, spellcheck: 'false',
+    oninput: async (e) => { sc.query = e.target.value; sc.results = sc.query.trim() ? await invoke('scrap_search', { query: sc.query }).catch(() => []) : null; drawList(); },
+  });
+  const list = h('div');
+  const row = (it, depth) => {
+    const isFolder = it.kind === 'folder';
+    const open = sc.open.has(it.id);
+    const kids = sc.items.filter((i) => i.parent === it.id);
+    const editing = sc.edit === it.id;
+    const r = h('div', {
+      class: 'tree-row' + (editing ? ' open-edit' : ''), style: `padding-left:${8 + depth * 22}px`,
+      onclick: () => {
+        if (isFolder) { open ? sc.open.delete(it.id) : sc.open.add(it.id); drawList(); }
+        else if (it.kind === 'note') { sc.edit = editing ? null : it.id; drawList(); }
+        else invoke('scrap_open', { id: it.id }).then(() => closeOverlay()).catch(fail);
+      },
+    },
+    h('span', { text: isFolder ? (open ? '📂' : '📁') : it.kind === 'note' ? '🗒' : '📄' }),
+    h('span', { class: 't', text: it.title, title: it.url || it.title }),
+    h('span', { class: 'muted', text: isFolder ? `${kids.length}` : [it.pages > 1 ? `${it.pages} pages` : '', it.size ? fmtBytes(it.size) : '', new Date(it.created * 1000).toLocaleDateString()].filter(Boolean).join(' · ') }),
+    h('span', { class: 'acts' },
+      h('button', { class: 'chip', text: '✎', title: 'Rename, notes, move', onclick: (e) => { e.stopPropagation(); sc.edit = editing ? null : it.id; drawList(); } }),
+      it.url ? h('button', { class: 'chip', text: '↗', title: 'Open the original page', onclick: (e) => { e.stopPropagation(); invoke('navigate_input', { input: it.url, newTab: true }).then(() => closeOverlay()).catch(fail); } }) : null,
+      it.kind === 'page' ? h('button', { class: 'chip', text: '📂', title: 'Show the saved files', onclick: (e) => { e.stopPropagation(); invoke('scrap_reveal', { id: it.id }); } }) : null,
+      h('button', { class: 'chip danger', text: '🗑', title: 'Delete', onclick: async (e) => {
+        e.stopPropagation();
+        if (!confirm(isFolder ? `Delete the folder “${it.title}” and everything in it?` : `Delete “${it.title}” from the ScrapBook?`)) return;
+        sc.items = await invoke('scrap_delete', { id: it.id }).catch((er) => { fail(er); return sc.items; }); drawList();
+      } })));
+    const out = [r];
+    if (editing) {
+      const title = h('input', { value: it.title });
+      const notes = h('textarea', { placeholder: 'Notes', rows: it.kind === 'note' ? 10 : 4 });
+      notes.value = it.notes || '';
+      const parent = h('select', null, ...folderOptions(it.parent, it.id));
+      out.push(h('div', { class: 'edit-box', style: `margin-left:${34 + depth * 22}px` }, title, notes,
+        h('div', { class: 'toolbar-row', style: 'margin-top:0' }, h('span', { class: 'muted', text: 'Folder' }), parent, h('span', { style: 'flex:1' }),
+          h('button', { class: 'btn', text: 'Cancel', onclick: () => { sc.edit = null; drawList(); } }),
+          h('button', { class: 'btn primary', text: 'Save', onclick: async () => {
+            try { sc.items = await invoke('scrap_update', { id: it.id, title: title.value, notes: notes.value, parent: parent.value }); sc.edit = null; drawList(); } catch (e) { fail(e); }
+          } }))));
+    }
+    if (isFolder && open) {
+      sortItems(kids).forEach((k) => out.push(...row(k, depth + 1)));
+      if (!kids.length) out.push(h('div', { class: 'muted', style: `padding:4px 0 4px ${40 + depth * 22}px`, text: '(empty)' }));
+    }
+    return out;
+  };
+  const sortItems = (arr) => arr.slice().sort((a, b) => (a.kind === 'folder') !== (b.kind === 'folder') ? (a.kind === 'folder' ? -1 : 1) : (a.kind === 'folder' ? a.title.localeCompare(b.title) : b.created - a.created));
+  const drawList = () => {
+    if (sc.results) {
+      const byId = Object.fromEntries(sc.items.map((i) => [i.id, i]));
+      swap(list, ...(sc.results.length ? sc.results.map((r) => {
+        const it = byId[r.id];
+        if (!it) return null;
+        return h('div', null, ...row(it, 0), r.snippet ? h('div', { class: 'muted', style: 'margin:-2px 0 8px 40px;font-size:12px', text: '…' + r.snippet + '…' }) : null);
+      }) : [h('p', { class: 'note', text: 'Nothing found.' })]));
+      return;
+    }
+    const top = sortItems(sc.items.filter((i) => !i.parent || !sc.items.some((f) => f.id === i.parent)));
+    swap(list, ...(top.length ? top.flatMap((it) => row(it, 0)) : [h('p', { class: 'note', text: 'Nothing saved yet. Open a page and press 📚 → Capture (or Ctrl+Shift+S).' })]));
+  };
+  put(body, search,
+    h('div', { class: 'toolbar-row' },
+      h('button', { class: 'btn', text: '+ Folder', onclick: async () => { const t = prompt('Folder name'); if (t) { sc.items = await invoke('scrap_new_folder', { title: t, parent: '' }).catch((e) => { fail(e); return sc.items; }); drawList(); } } }),
+      h('button', { class: 'btn', text: '+ Note', onclick: async () => { sc.items = await invoke('scrap_new_note', { title: 'Note ' + new Date().toLocaleString(), parent: '', notes: '' }).catch((e) => { fail(e); return sc.items; }); sc.edit = sc.items[sc.items.length - 1].id; drawList(); } }),
+      h('span', { style: 'flex:1' }),
+      h('span', { class: 'muted', text: `${sc.items.filter((i) => i.kind === 'page').length} pages saved` }),
+      h('button', { class: 'btn primary', text: '📚 Capture this page', onclick: () => openScrap('capture') })),
+    list);
+  drawList();
+  setTimeout(() => search.focus(), 30);
+}
+
+function renderScrapCapture(body) {
+  const sc = S.scrap;
+  const o = sc.opts;
+  const t = activeTab();
+  const ok = t && /^https?:/.test(t.url) && !/\.localhost/.test(t.url);
+  const title = h('input', { class: 'big-input', value: o.title, oninput: (e) => { o.title = e.target.value; } });
+  put(body, 
+    ok ? null : h('p', { class: 'warn-text', text: 'Open a web page first (saved copies and built-in pages can’t be captured).' }),
+    h('div', { class: 'muted', style: 'margin-bottom:6px', text: t ? (t.snapshotOf || t.url) : '' }),
+    title,
+    h('div', { class: 'opts' },
+      h('label', null, 'Save into', h('select', { onchange: (e) => { o.folder = e.target.value; } }, ...folderOptions(o.folder))),
+      h('label', null, 'What', h('select', { onchange: (e) => { o.selection = e.target.value === 'sel'; } },
+        h('option', { value: 'page', text: 'The whole page', selected: !o.selection }),
+        h('option', { value: 'sel', text: 'Only the text I selected', selected: o.selection }))),
+      h('label', null, 'Also save the pages it links to', h('select', { onchange: (e) => { o.depth = parseInt(e.target.value, 10); } },
+        ...[[0, 'No, only this page'], [1, '1 level (pages linked from here)'], [2, '2 levels'], [3, '3 levels']].map(([v, txt]) => h('option', { value: String(v), text: txt, selected: o.depth === v })))),
+      h('label', null, 'At most (pages)', h('input', { type: 'number', min: '1', max: '300', value: String(o.maxPages), oninput: (e) => { o.maxPages = Math.max(1, parseInt(e.target.value || '30', 10)); } }))),
+    h('label', { class: 'muted', style: 'display:block;margin-top:10px' }, h('input', { type: 'checkbox', checked: o.sameSite, onchange: (e) => { o.sameSite = e.target.checked; } }), ' Only linked pages on the same site (recommended)'),
+    h('p', { class: 'note', text: 'Pictures and styles are saved with the page, scripts are left out, so it opens offline exactly as it looks now. Linked pages are opened invisibly one by one and their links point to each other. On saved pages a small toolbar lets you highlight, add sticky notes and remove parts.' }),
+    h('div', { class: 'toolbar-row' }, h('span', { style: 'flex:1' }),
+      h('button', { class: 'btn primary', text: sc.busy ? 'Capturing…' : '📚 Capture', disabled: !ok || !!sc.busy, onclick: async () => {
+        sc.busy = { done: 0, total: 1, current: t.url };
+        renderScrap();
+        try { await invoke('scrap_capture', { opts: { folder: o.folder, selection: o.selection, depth: o.depth, sameSite: o.sameSite, maxPages: o.maxPages, title: o.title } }); }
+        catch (e) { sc.busy = null; renderScrap(); fail(e); }
+      } })));
+}
+
+// ------------------------------------------------------------------ offline AI (Ollama)
+
+const AI_ACTIONS = [
+  ['improve', '✨ Improve mail'], ['fix', 'Fix spelling & grammar'], ['formal', 'More formal'], ['shorter', 'Shorter'],
+  ['friendly', 'Friendlier'], ['reply', '↩ Write a reply'], ['summary', 'Summarise'], ['translate', 'Translate to English'],
+];
+const renderAiSoon = soon(() => renderAiOutputOnly());
+
+async function openAi(grab) {
+  const a = S.ai;
+  if (grab) invoke('ai_grab').catch(() => {});
+  await openOverlay('ai');
+  renderAi();
+  refreshAiStatus();
+}
+
+async function refreshAiStatus() {
+  const a = S.ai;
+  $('#ai-status').textContent = 'checking Ollama…';
+  a.status = await invoke('ai_status').catch(() => null);
+  const st = a.status;
+  $('#ai-status').textContent = !st ? '' : st.running ? `● Ollama ${st.version || ''} · ${st.model || 'no model'}` : st.message;
+  if (st && st.running && st.model) invoke('ai_preload').catch(() => {});
+  if (S.overlay === 'ai') renderAi();
+}
+
+function aiRun(mode) {
+  const a = S.ai;
+  if (!a.source.trim()) { toast('Type or paste your text on the left (or press “Take from page”).'); return; }
+  a.id = Date.now();
+  a.lastMode = mode;
+  a.out = '';
+  a.busy = true;
+  invoke('ai_run', { req: { id: a.id, mode, text: a.source, instruction: a.instr, history: [] } }).catch((e) => { a.busy = false; fail(e); });
+  renderAi();
+}
+
+function renderAi() {
+  const a = S.ai;
+  document.querySelectorAll('#ai-nav button').forEach((b) => b.classList.toggle('on', b.dataset.tab === a.tab));
+  const body = h('div');
+  $('#ai-body').replaceChildren(body);
+  const st = a.status;
+  if (st && (!st.running || !st.model)) {
+    put(body, h('div', { class: 'card' },
+      h('b', { text: st.running ? 'Ollama has no model yet' : 'The offline AI (Ollama) is not running' }),
+      h('div', { class: 'muted', text: st.message }),
+      st.folder ? h('div', { class: 'muted', text: 'Linked folder: ' + st.folder }) : null,
+      h('div', { class: 'toolbar-row' },
+        h('button', { class: 'btn primary', text: st.folder ? 'Link another folder…' : 'Link Ollama folder…', title: 'Choose the folder with ollama.exe / RUN-PORTABLE.bat (e.g. “Offline Chatgpt AI”)', onclick: async () => {
+          try { const msg = await invoke('ai_link_folder', { path: null }); if (msg) toast(msg.split('\n')[0]); setTimeout(refreshAiStatus, 4000); } catch (e) { fail(e); }
+        } }),
+        st.startCmd && !st.running ? h('button', { class: 'btn', text: st.starting ? 'Starting…' : '▶ Start Ollama', onclick: () => invoke('ai_start').then(() => { toast('Starting Ollama…'); setTimeout(refreshAiStatus, 5000); }).catch(fail) }) : null,
+        st.running && !st.models.length && st.importBat ? h('button', { class: 'btn', text: 'Run IMPORT-MODEL.bat', onclick: () => invoke('ai_import').then(() => toast('Importing — wait for the black window to finish, then press Check again.')).catch(fail) }) : null,
+        h('button', { class: 'btn', text: 'Check again', onclick: refreshAiStatus }))));
+  } else if (st && st.models.length > 1) {
+    put(body, h('div', { class: 'toolbar-row', style: 'margin-top:0;margin-bottom:8px' }, h('span', { class: 'muted', text: 'Model' }),
+      h('select', { onchange: (e) => invoke('ai_set_model', { model: e.target.value }).then(refreshAiStatus) }, ...st.models.map((m) => h('option', { value: m, text: m, selected: m === st.model })))));
+  }
+  if (a.tab === 'chat') return renderAiChat(body);
+  const kindLabel = { field: 'from the text box you were typing in', 'field-sel': 'the part you selected in the text box', rich: 'from the mail editor', 'rich-sel': 'the part you selected in the editor', selection: 'selected on the page (read-only: use Copy)', none: '' }[a.sourceKind] || '';
+  const src = h('textarea', { class: 'ai-text', placeholder: 'Your text. Click in the mail you are writing and press ✨ (Ctrl+Shift+E), or paste it here.', oninput: (e) => { a.source = e.target.value; } });
+  src.value = a.source;
+  const out = h('textarea', { class: 'ai-out' + (a.busy ? ' busy' : ''), id: 'ai-out', placeholder: 'The AI’s version appears here. You can edit it before using it.', oninput: (e) => { a.out = e.target.value; } });
+  out.value = a.out;
+  const instr = h('input', { class: 'big-input', style: 'height:36px;font-size:14px;flex:1;width:auto', placeholder: 'Or tell the AI what to do, e.g. “confirm we will deliver the spares on Friday, ask for the PO number”', value: a.instr, oninput: (e) => { a.instr = e.target.value; }, onkeydown: (e) => { if (e.key === 'Enter') aiRun('custom'); } });
+  put(body, 
+    h('div', { class: 'ai-acts' }, ...AI_ACTIONS.map(([m, label]) => h('button', { class: 'btn' + (m === 'improve' ? ' primary' : ''), text: label, disabled: a.busy, onclick: () => aiRun(m) })),
+      a.busy ? h('button', { class: 'btn danger', text: '■ Stop', onclick: () => invoke('ai_stop').then(() => { a.busy = false; renderAi(); }) }) : null),
+    h('div', { class: 'toolbar-row', style: 'margin:0 0 10px' }, instr, h('button', { class: 'btn', text: 'Run', disabled: a.busy, onclick: () => aiRun('custom') })),
+    h('div', { class: 'ai-cols' },
+      h('div', null,
+        h('div', { class: 'toolbar-row', style: 'margin:0 0 6px' }, h('b', { text: 'Your text' }), h('span', { class: 'muted', text: kindLabel }), h('span', { style: 'flex:1' }),
+          h('button', { class: 'btn', text: '⟳ Take from page', title: 'Reads the text box you clicked in, or the text you selected', onclick: () => invoke('ai_grab').catch(fail) })),
+        src),
+      h('div', null,
+        h('div', { class: 'toolbar-row', style: 'margin:0 0 6px' }, h('b', { text: a.busy ? 'AI is writing…' : 'AI suggestion' }), h('span', { style: 'flex:1' }),
+          h('button', { class: 'btn primary', id: 'ai-replace', text: a.sourceKind && a.sourceKind.endsWith('sel') ? '⤵ Replace selection in page' : '⤵ Replace in page', disabled: !a.out || a.busy || !a.editable, title: 'Puts this text back into the mail you are writing', onclick: () => invoke('ai_apply', { text: a.out }).then(() => { closeOverlay(); toast('✨ Text replaced — Ctrl+Z in the page undoes it.'); }).catch(fail) }),
+          h('button', { class: 'btn', text: 'Copy', disabled: !a.out, onclick: () => invoke('use_text', { text: a.out, mode: 'copy' }).then(() => toast('Copied')).catch(fail) }),
+          h('button', { class: 'btn', text: '📱', title: 'Send to phone', disabled: !a.out, onclick: () => sendToPhone(a.out) }),
+          h('button', { class: 'btn', text: '⇦ Use as my text', disabled: !a.out || a.busy, onclick: () => { a.source = a.out; a.out = ''; renderAi(); } })),
+        out)));
+  if (a.busy) setTimeout(() => { out.scrollTop = out.scrollHeight; }, 0);
+}
+
+function renderAiOutputOnly() {
+  const a = S.ai;
+  const out = $('#ai-out');
+  if (a.tab !== 'write' || !out) { renderAi(); return; }
+  out.value = a.out;
+  out.classList.toggle('busy', a.busy);
+  out.scrollTop = out.scrollHeight;
+  if (!a.busy) renderAi();
+}
+
+function renderAiChat(body) {
+  const a = S.ai;
+  const log = h('div', { class: 'chat-log' }, ...(a.chat.length ? a.chat.map((m) => h('div', { class: 'msg ' + m.role, text: m.content || '…' })) : [h('p', { class: 'note', text: 'Ask anything — it runs on this PC, offline. E.g. “Draft a delay notice to the charterers: ETA Rotterdam slips 12 h due to fuel pump repair.”' })]));
+  const input = h('textarea', { class: 'ai-text', style: 'min-height:70px;height:80px', placeholder: 'Message (Enter to send, Shift+Enter for a new line)' });
+  input.value = a.chatInput;
+  const send = () => {
+    const text = input.value.trim();
+    if (!text || a.busy) return;
+    const history = a.chat.map((m) => ({ role: m.role, content: m.content }));
+    a.chat.push({ role: 'user', content: text }, { role: 'assistant', content: '' });
+    a.chatInput = '';
+    a.busy = true;
+    a.chatId = Date.now();
+    invoke('ai_run', { req: { id: a.chatId, mode: 'chat', text, instruction: '', history } }).catch((e) => { a.busy = false; fail(e); });
+    renderAi();
+  };
+  input.addEventListener('input', () => { a.chatInput = input.value; });
+  input.addEventListener('keydown', (e) => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); send(); } });
+  put(body, log,
+    h('div', { class: 'toolbar-row' }, input),
+    h('div', { class: 'toolbar-row', style: 'margin-top:6px' },
+      h('button', { class: 'btn', text: 'New chat', onclick: () => { a.chat = []; renderAi(); } }),
+      a.chat.length ? h('button', { class: 'btn', text: 'Copy last answer', onclick: () => { const last = [...a.chat].reverse().find((m) => m.role === 'assistant'); if (last) invoke('use_text', { text: last.content, mode: 'copy' }).then(() => toast('Copied')); } }) : null,
+      h('span', { style: 'flex:1' }),
+      a.busy ? h('button', { class: 'btn danger', text: '■ Stop', onclick: () => invoke('ai_stop').then(() => { a.busy = false; renderAi(); }) }) : null,
+      h('button', { class: 'btn primary', text: 'Send', disabled: a.busy, onclick: send })));
+  setTimeout(() => { log.scrollTop = log.scrollHeight; if (!a.busy) input.focus(); }, 0);
+}
+
 // ------------------------------------------------------------------ settings panel
 
 async function openSettings(tab) {
@@ -857,6 +1340,16 @@ const SETTINGS_FORM = [
     ['offerSaveLogins', 'bool', 'Offer to save passwords'],
     ['neverSaveHosts', 'list', 'Never offer for these hosts'],
   ]],
+  ['Download all', [
+    ['dtaFolder', 'text', 'Default folder', 'Empty = your Downloads folder.'],
+    ['dtaConcurrency', 'number', 'Downloads at the same time'],
+  ]],
+  ['Offline AI (Ollama)', [
+    ['aiUrl', 'text', 'Ollama address', 'Normally http://127.0.0.1:11434'],
+    ['aiAutostart', 'bool', 'Start Ollama together with Ferro', 'Uses the folder linked in ✨ AI.'],
+    ['aiCtx', 'number', 'Context size (tokens)', '8192 handles long mail threads; lower = less memory.'],
+    ['aiExtra', 'text', 'Always tell the AI', 'e.g. “Sign as Chief Engineer, MV LENA RIVER. British English.”'],
+  ]],
   ['VMA Search', [
     ['vmaSearchAuto', 'bool', 'Show the VMA Search bar on VMA pages', 'Your VMA Search v10.5 bar, built in. 🔍 / Ctrl+K opens it on any intranet list page.'],
     ['vmaSearchHosts', 'list', 'Show it automatically on these hosts', 'One per line, * wildcard (default: vma).'],
@@ -937,6 +1430,8 @@ function renderHelp(body) {
     ['F5', 'Reload'], ['Alt+← / Alt+→', 'Back / forward'], ['F12', 'Developer tools'], ['Middle-click / Ctrl+click', 'Open link in background tab'],
     ['Ctrl+\\', 'Split view on / off (opens this page again on the right)'], ['Ctrl+Shift+V', 'Clipboard history, shortcut words, phone'],
     ['word + Space / Tab', 'Expand a shortcut word in any text box (intranet pages)'],
+    ['Ctrl+Shift+E', '✨ Offline AI: improve the mail you are typing'], ['Ctrl+Shift+D', 'Download all links / attachments of the page'],
+    ['Ctrl+Shift+S', 'Save the page to the ScrapBook'],
   ];
   body.append(
     h('table', { class: 'keys' }, keys.map(([k, d]) => h('tr', null, h('td', null, h('kbd', { text: k })), h('td', { text: d })))),
@@ -1020,6 +1515,9 @@ document.addEventListener('keydown', (e) => {
   else if (ctrl && (k === 'k' || k === 'e')) { e.preventDefault(); pageSearch(e.shiftKey); }
   else if (ctrl && e.shiftKey && k === 'v' && document.activeElement === document.body) { e.preventDefault(); openClip(); }
   else if (ctrl && !e.shiftKey && k === '\\') { e.preventDefault(); invoke('split_toggle').catch(fail); }
+  else if (ctrl && e.shiftKey && k === 'e') { e.preventDefault(); openAi(true); }
+  else if (ctrl && e.shiftKey && k === 'd') { e.preventDefault(); openDta(); }
+  else if (ctrl && e.shiftKey && k === 's') { e.preventDefault(); quickCapture(); }
   else if (ctrl && k === 'd') { e.preventDefault(); addFavorite(); }
   else if (ctrl && k === 'tab') { e.preventDefault(); invoke('cycle_tab', { delta: e.shiftKey ? -1 : 1 }); }
   else if (e.altKey && /^Digit[1-9]$/.test(e.code || '')) {
@@ -1057,6 +1555,12 @@ async function init() {
   });
   $('#btn-search').addEventListener('click', (e) => (S.overlay === 'search' ? closeOverlay(true) : pageSearch(e.shiftKey)));
   $('#btn-split').addEventListener('click', () => { closeOverlay(); invoke('split_toggle').catch(fail); });
+  $('#btn-dta').addEventListener('click', () => (S.overlay === 'dta' ? closeOverlay(true) : openDta()));
+  $('#btn-scrap').addEventListener('click', () => (S.overlay === 'scrap' ? closeOverlay(true) : openScrap('library')));
+  $('#btn-ai').addEventListener('click', () => (S.overlay === 'ai' ? closeOverlay(true) : openAi(true)));
+  document.querySelectorAll('#dta-nav button').forEach((b) => b.addEventListener('click', () => { S.dta.tab = b.dataset.tab; renderDta(); }));
+  document.querySelectorAll('#scrap-nav button').forEach((b) => b.addEventListener('click', () => openScrap(b.dataset.tab)));
+  document.querySelectorAll('#ai-nav button').forEach((b) => b.addEventListener('click', () => { S.ai.tab = b.dataset.tab; renderAi(); }));
   $('#btn-clip').addEventListener('click', () => (S.overlay === 'clip' ? closeOverlay(true) : openClip()));
   document.querySelectorAll('#clip-nav button').forEach((b) => b.addEventListener('click', () => openClip(b.dataset.tab)));
   $('#btn-menu').addEventListener('click', () => (S.overlay === 'settings' ? closeOverlay(true) : openSettings()));
@@ -1101,6 +1605,60 @@ async function init() {
       ['Show in folder', () => invoke('reveal_path', { path: files[n - 1].path })],
     ].filter(Boolean), 60000);
   });
+  await listen('dta-links', (e) => {
+    const d = S.dta;
+    d.loading = false;
+    d.page = { url: e.payload.url, title: e.payload.title || '' };
+    d.links = (e.payload.links || []).map((l) => ({ ...l, foundOn: '' }));
+    d.sub = safeName(d.page.title || hostOf(d.page.url));
+    applyDtaFilters();
+    if (S.overlay === 'dta') renderDta();
+  });
+  await listen('dta-more-links', (e) => {
+    const d = S.dta;
+    const have = new Set(d.links.map((l) => l.url));
+    for (const l of e.payload.links || []) {
+      if (!have.has(l.url)) { have.add(l.url); d.links.push({ ...l, foundOn: e.payload.foundOn }); if (matchesDta(l)) d.checked.add(l.url); }
+    }
+    d.scan = { done: e.payload.done, total: e.payload.total, running: e.payload.done < e.payload.total };
+    if (S.overlay === 'dta' && d.tab === 'pick') renderDtaSoon();
+  });
+  await listen('dta-scan', (e) => { S.dta.scan = { done: e.payload.done, total: e.payload.total, running: false }; if (S.overlay === 'dta') renderDta(); });
+  await listen('dta-progress', (e) => {
+    S.dta.jobs = e.payload;
+    updateDtaBadge();
+    if (S.overlay === 'dta' && S.dta.tab === 'queue') renderDtaSoon();
+  });
+  await listen('scrap-progress', (e) => { S.scrap.busy = e.payload; if (S.overlay === 'scrap') renderScrap(); });
+  await listen('scrap-saved', (e) => {
+    S.scrap.busy = null;
+    S.scrap.items = [...S.scrap.items.filter((i) => i.id !== e.payload.id), e.payload];
+    if (S.overlay === 'scrap') { S.scrap.tab = 'library'; renderScrap(); }
+    toastActions(`📚 Saved to ScrapBook: ${e.payload.title}`, [['Open', () => invoke('scrap_open', { id: e.payload.id }).catch(fail)]], 10000);
+  });
+  await listen('ai-source', (e) => {
+    const a = S.ai;
+    a.source = e.payload.text || '';
+    a.sourceKind = e.payload.kind;
+    a.editable = !!e.payload.editable;
+    if (S.overlay === 'ai') renderAi();
+  });
+  await listen('ai-chunk', (e) => {
+    const a = S.ai;
+    const p = e.payload;
+    if (p.id === a.chatId) {
+      const last = a.chat[a.chat.length - 1];
+      if (last && last.role === 'assistant') last.content = p.text;
+      if (p.done) { a.busy = false; a.chatId = 0; if (p.error) last.content = (last.content ? last.content + '\n\n' : '') + '⚠ ' + p.error; }
+      if (S.overlay === 'ai') renderAiSoon();
+      return;
+    }
+    if (p.id !== a.id) return;
+    a.out = p.text + (p.error ? (p.text ? '\n\n' : '') + '⚠ ' + p.error : '');
+    if (p.done) a.busy = false;
+    if (S.overlay === 'ai') renderAiSoon();
+  });
+  await listen('ai-status', (e) => { $('#ai-status').textContent = e.payload.message || ''; });
   await listen('hotspot', (e) => { S.hotspot = e.payload; if (S.overlay === 'clip' && S.clipTab === 'phone') renderClip(); });
   await listen('localsend-network', (e) => {
     if (S.ls) S.ls.networks = e.payload;
@@ -1115,6 +1673,9 @@ async function init() {
     if (a === 'focus-address') { closeOverlay(); focusAddress(); }
     else if (a === 'search' || a === 'ferro-search') openSearch();
     else if (a === 'clipboard') openClip();
+    else if (a === 'ai') openAi(true);
+    else if (a === 'download-all') openDta();
+    else if (a === 'scrap-capture') quickCapture();
     else if (a === 'add-favorite') addFavorite();
   });
 

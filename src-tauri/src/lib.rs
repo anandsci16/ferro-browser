@@ -8,8 +8,10 @@
 //! * Built-in PDF / Word / Excel / CSV viewer, auto-login, favourites with Alt+1..9 and
 //!   keywords, and links that open Explorer folders or launch programs.
 
+mod ai;
 mod autologin;
 mod browser;
+mod bulk;
 mod clips;
 mod commands;
 mod content;
@@ -22,6 +24,7 @@ mod indexer;
 mod launcher;
 mod localsend;
 mod netinfo;
+mod scrapbook;
 mod settings;
 mod sheets;
 mod snapshot;
@@ -29,6 +32,7 @@ mod state;
 mod util;
 mod vault;
 mod viewer;
+mod webcookies;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -88,6 +92,32 @@ pub fn run() {
             commands::localsend_info,
             commands::localsend_send,
             commands::data_location,
+            commands::dta_collect,
+            commands::dta_scan,
+            commands::dta_scan_cancel,
+            commands::dta_start,
+            commands::dta_list,
+            commands::dta_control,
+            commands::pick_folder,
+            commands::scrap_list,
+            commands::scrap_capture,
+            commands::scrap_new_folder,
+            commands::scrap_new_note,
+            commands::scrap_update,
+            commands::scrap_delete,
+            commands::scrap_open,
+            commands::scrap_search,
+            commands::scrap_reveal,
+            commands::ai_status,
+            commands::ai_link_folder,
+            commands::ai_start,
+            commands::ai_import,
+            commands::ai_set_model,
+            commands::ai_preload,
+            commands::ai_grab,
+            commands::ai_run,
+            commands::ai_stop,
+            commands::ai_apply,
             commands::localsend_scan,
             commands::hotspot,
             commands::attach_to_page,
@@ -104,6 +134,9 @@ pub fn run() {
             content::save_snapshot,
             content::clip_add,
             content::get_shortcuts,
+            content::dta_page_links,
+            content::scrap_page_data,
+            content::ai_source,
         ])
         .setup(|app| {
             let handle = app.handle().clone();
@@ -114,6 +147,21 @@ pub fn run() {
             }
             localsend::start(handle.clone());
             clips::start_clipboard_watch(handle.clone());
+            {
+                // the offline AI is ready when you need it
+                let h = handle.clone();
+                tauri::async_runtime::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_secs(6)).await;
+                    let (auto, cmd) = {
+                        let st = tauri::Manager::state::<state::AppState>(&h);
+                        let s = st.settings.read();
+                        (s.ai_autostart, s.ai_start_cmd.clone())
+                    };
+                    if auto && !cmd.is_empty() && !ai::status(&h).await.running {
+                        let _ = ai::start_server(&h);
+                    }
+                });
+            }
             browser::init_window(&handle)?;
             Ok(())
         })

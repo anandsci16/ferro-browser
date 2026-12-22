@@ -60,6 +60,9 @@
     if (e.ctrlKey && !e.altKey && !e.metaKey) {
       if (e.shiftKey && k === 'tab') action = 'prev-tab';
       else if (e.shiftKey && k === 'v') action = 'clipboard';
+      else if (e.shiftKey && k === 'e') action = 'ai';
+      else if (e.shiftKey && k === 'd') action = 'download-all';
+      else if (e.shiftKey && k === 's') action = 'scrap-capture';
       else if (!e.shiftKey && k === '\\') action = 'split';
       else if (!e.shiftKey) {
         if (k === 't') action = 'new-tab';
@@ -362,6 +365,274 @@
     clearTimeout(spaTimer);
     spaTimer = setTimeout(function () { scheduleIndex(false); }, 2500);
   }
+
+
+  // ---------------------------------------------------------------- Download all: links in this page
+  window.__ferroDtaCollect = function (nonce) {
+    var out = [], seen = {};
+    function add(u, text, kind) {
+      if (!u || out.length >= 20000) return;
+      var a;
+      try { a = new URL(u, document.baseURI); } catch (e) { return; }
+      if (!/^https?:$/.test(a.protocol)) return;
+      a.hash = '';
+      var href = a.href;
+      if (seen[href]) { if (text && !seen[href].text) seen[href].text = text; return; }
+      seen[href] = { url: href, text: (text || '').replace(/\s+/g, ' ').trim().slice(0, 200), kind: kind };
+      out.push(seen[href]);
+    }
+    function scan(doc) {
+      Array.prototype.forEach.call(doc.querySelectorAll('a[href], area[href]'), function (a) {
+        var img = a.querySelector && a.querySelector('img');
+        add(a.getAttribute('href'), a.textContent.trim() || a.title || (img && (img.alt || img.title)) || '', 'link');
+      });
+      Array.prototype.forEach.call(doc.querySelectorAll('img'), function (i) { add(i.currentSrc || i.src, i.alt || i.title || '', 'image'); });
+      Array.prototype.forEach.call(doc.querySelectorAll('video[src], audio[src], source[src], embed[src]'), function (m) { add(m.src || m.getAttribute('src'), '', 'media'); });
+      Array.prototype.forEach.call(doc.querySelectorAll('object[data]'), function (m) { add(m.data, '', 'media'); });
+      Array.prototype.forEach.call(doc.querySelectorAll('iframe, frame'), function (f) {
+        try { if (f.contentDocument && f.contentDocument.documentElement) { scan(f.contentDocument); return; } } catch (e) {}
+        add(f.src, '(frame)', 'link');
+      });
+    }
+    try { scan(document); } catch (e) {}
+    invoke('dta_page_links', { nonce: nonce, page: { title: document.title, links: out } }).catch(function () {});
+  };
+
+  // ---------------------------------------------------------------- ScrapBook capture
+  // Serialises the page as you see it (form values, canvas pictures, same-site frames),
+  // without scripts; pictures and styles become "ferro-res:N" for Ferro to download.
+  window.__ferroScrapCapture = function (nonce, onlySelection) {
+    var res = [], resIdx = {}, frames = [];
+    function abs(u, base) {
+      if (!u) return null;
+      try { return new URL(String(u).trim(), base || document.baseURI).href; } catch (e) { return null; }
+    }
+    function addRes(u) {
+      if (!u || !/^https?:/i.test(u)) return null;
+      u = u.split('#')[0];
+      if (resIdx[u] === undefined) { resIdx[u] = res.length; res.push(u); }
+      return 'ferro-res:' + resIdx[u];
+    }
+    function cssUrls(text, base) {
+      return String(text || '').replace(/url\(\s*(['"]?)([^'")]*)\1\s*\)/gi, function (m, q, u) {
+        if (!u || /^(data:|#|about:|ferro-res:)/i.test(u.trim())) return m;
+        var r = addRes(abs(u, base));
+        return r ? 'url("' + r + '")' : m;
+      });
+    }
+    function sheetText(sheet, depth) {
+      var out = [];
+      try {
+        var rules = sheet.cssRules;
+        for (var i = 0; i < rules.length; i++) {
+          var r = rules[i];
+          if (r.type === 3 && r.styleSheet && depth < 5) {
+            var inner = sheetText(r.styleSheet, depth + 1);
+            if (inner !== null) out.push(r.media && r.media.mediaText ? '@media ' + r.media.mediaText + '{' + inner + '}' : inner);
+          } else out.push(cssUrls(r.cssText, sheet.href || document.baseURI));
+        }
+      } catch (e) { return null; } // a style sheet from another site: keep its link
+      return out.join('\n');
+    }
+    function each(list, fn) { for (var i = 0; i < list.length; i++) fn(list[i], i); }
+    function pairs(root, orig, sel, fn) {
+      var c = root.querySelectorAll(sel), o = orig ? orig.querySelectorAll(sel) : [];
+      for (var i = 0; i < c.length; i++) fn(c[i], c.length === o.length ? o[i] : null);
+    }
+    function processRoot(root, orig, doc) {
+      var base = doc.baseURI;
+      // 1. things that need the live original (do these before removing anything)
+      pairs(root, orig, 'link', function (l, o) {
+        var rel = (l.getAttribute('rel') || '').toLowerCase();
+        if (/stylesheet/.test(rel)) {
+          var txt = o && o.sheet ? sheetText(o.sheet, 0) : null;
+          if (txt !== null && txt !== undefined) {
+            var st = doc.createElement('style');
+            if (l.getAttribute('media')) st.setAttribute('media', l.getAttribute('media'));
+            st.textContent = txt;
+            l.replaceWith(st);
+          } else {
+            var h = abs(l.getAttribute('href'), base);
+            if (h) l.setAttribute('href', h);
+          }
+        } else if (/icon/.test(rel)) {
+          var r = addRes(abs(l.getAttribute('href'), base));
+          if (r) l.setAttribute('href', r); else l.remove();
+        } else l.remove();
+      });
+      pairs(root, orig, 'img', function (img, o) {
+        var src = (o && o.currentSrc) || abs(img.getAttribute('src'), base);
+        var lazy = img.getAttribute('data-src') || img.getAttribute('data-original');
+        if ((!src || /^data:image\/gif/.test(src)) && lazy) src = abs(lazy, base);
+        var r = addRes(src);
+        if (r) img.setAttribute('src', r); else if (src && !/^data:/.test(src)) img.setAttribute('src', src);
+        img.removeAttribute('srcset'); img.removeAttribute('sizes'); img.removeAttribute('loading');
+      });
+      pairs(root, orig, 'iframe, frame', function (f, o) {
+        var d = null;
+        try { d = o && o.contentDocument; } catch (e) { d = null; }
+        if (d && d.documentElement && frames.length < 30) {
+          var k = frames.length;
+          frames.push(null);
+          frames[k] = captureDoc(d);
+          f.setAttribute('src', 'ferro-frame:' + k);
+          f.removeAttribute('srcdoc');
+        } else {
+          var u = abs(f.getAttribute('src'), base);
+          if (u) f.setAttribute('src', u);
+        }
+      });
+      pairs(root, orig, 'input', function (c, o) {
+        if (!o) return;
+        var t = (o.type || '').toLowerCase();
+        if (t === 'checkbox' || t === 'radio') { if (o.checked) c.setAttribute('checked', ''); else c.removeAttribute('checked'); }
+        else if (t === 'password') c.removeAttribute('value');
+        else if (t !== 'file') c.setAttribute('value', o.value);
+      });
+      pairs(root, orig, 'textarea', function (c, o) { if (o) c.textContent = o.value; });
+      pairs(root, orig, 'select', function (c, o) {
+        if (!o) return;
+        each(c.options, function (opt, i) { if (o.options[i] && o.options[i].selected) opt.setAttribute('selected', ''); else opt.removeAttribute('selected'); });
+      });
+      pairs(root, orig, 'canvas', function (c, o) {
+        if (!o) return;
+        try {
+          var img = doc.createElement('img');
+          img.src = o.toDataURL();
+          img.width = o.width; img.height = o.height;
+          if (c.getAttribute('style')) img.setAttribute('style', c.getAttribute('style'));
+          if (c.className) img.className = c.className;
+          c.replaceWith(img);
+        } catch (e) {}
+      });
+      // 2. other pictures, links and styles
+      each(root.querySelectorAll('input[type=image][src], embed[src]'), function (e) { var r = addRes(abs(e.getAttribute('src'), base)); if (r) e.setAttribute('src', r); });
+      each(root.querySelectorAll('video[poster]'), function (e) { var r = addRes(abs(e.getAttribute('poster'), base)); if (r) e.setAttribute('poster', r); });
+      each(root.querySelectorAll('video[src], audio[src], source[src]'), function (e) { var u = abs(e.getAttribute('src'), base); if (u) e.setAttribute('src', u); });
+      each(root.querySelectorAll('[background]'), function (e) { var r = addRes(abs(e.getAttribute('background'), base)); if (r) e.setAttribute('background', r); });
+      each(root.querySelectorAll('image[href], image[*|href]'), function (e) {
+        var hv = e.getAttribute('href') || e.getAttributeNS('http://www.w3.org/1999/xlink', 'href');
+        var r = addRes(abs(hv, base));
+        if (r) { e.setAttribute('href', r); e.removeAttributeNS('http://www.w3.org/1999/xlink', 'href'); }
+      });
+      each(root.querySelectorAll('a[href], area[href]'), function (a) {
+        var h = a.getAttribute('href');
+        if (/^\s*javascript:/i.test(h)) a.setAttribute('href', '#');
+        else if (h && h.charAt(0) !== '#') { var u = abs(h, base); if (u) a.setAttribute('href', u); }
+      });
+      each(root.querySelectorAll('form[action]'), function (f) { var u = abs(f.getAttribute('action'), base); if (u) f.setAttribute('action', u); });
+      each(root.querySelectorAll('style'), function (s) { s.textContent = cssUrls(s.textContent, base); });
+      each(root.querySelectorAll('[style]'), function (e) { e.setAttribute('style', cssUrls(e.getAttribute('style'), base)); });
+      // 3. remove what doesn't belong in a saved page
+      each(root.querySelectorAll('mark[data-vds]'), function (m) { m.replaceWith(doc.createTextNode(m.textContent)); });
+      each(root.querySelectorAll('script, base, meta[http-equiv], [data-vds], [data-vds-fav], #vma-ds6-style, .ferro-att, .ferro-att-tmp'), function (n) { n.remove(); });
+      each(root.querySelectorAll('[data-vds-hidden]'), function (n) { n.removeAttribute('data-vds-hidden'); });
+      each(root.querySelectorAll('*'), function (el) {
+        for (var i = el.attributes.length - 1; i >= 0; i--) {
+          var n = el.attributes[i].name;
+          if (n.length > 2 && n.charAt(0) === 'o' && n.charAt(1) === 'n') el.removeAttribute(n);
+        }
+      });
+    }
+    function doctype(d) { return d.doctype ? '<!DOCTYPE ' + d.doctype.name + '>\n' : ''; } // no doctype = old-style page, keep it that way
+    function captureDoc(d) {
+      var orig = d.documentElement, clone = orig.cloneNode(true);
+      processRoot(clone, orig, d);
+      return doctype(d) + clone.outerHTML;
+    }
+    var html, text;
+    try {
+      var sel = window.getSelection();
+      if (onlySelection && sel && !sel.isCollapsed) {
+        var head = document.head ? document.head.cloneNode(true) : document.createElement('head');
+        var tmp = document.createElement('html');
+        processRoot(head, document.head, document);
+        var body = document.createElement('body');
+        body.setAttribute('style', 'max-width:1100px;margin:24px auto;padding:0 16px');
+        for (var i = 0; i < sel.rangeCount; i++) body.appendChild(sel.getRangeAt(i).cloneContents());
+        processRoot(body, null, document);
+        tmp.appendChild(head); tmp.appendChild(body);
+        html = '<!DOCTYPE html>\n' + tmp.outerHTML;
+        text = sel.toString();
+      } else {
+        html = captureDoc(document);
+        text = document.body ? document.body.innerText : '';
+      }
+    } catch (e) {
+      html = '<!DOCTYPE html><html><body><p>Ferro could not capture this page: ' + String(e).replace(/</g, '&lt;') + '</p></body></html>';
+      text = '';
+    }
+    var links = [], seenL = {};
+    each(document.querySelectorAll('a[href]'), function (a) {
+      if (links.length >= 3000) return;
+      var h = a.href;
+      if (!/^https?:/i.test(h)) return;
+      h = h.split('#')[0];
+      if (!seenL[h]) { seenL[h] = 1; links.push(h); }
+    });
+    var iconEl = document.querySelector('link[rel~="icon"]');
+    invoke('scrap_page_data', {
+      nonce: nonce,
+      page: {
+        title: document.title, html: html, frames: frames, resources: res,
+        text: String(text || '').slice(0, 500000), links: links,
+        icon: iconEl ? iconEl.href : (location.origin + '/favicon.ico')
+      }
+    }).catch(function () {});
+  };
+
+  // ---------------------------------------------------------------- AI: the text you are writing
+  // Grab the text box you are in (or what you selected) for Ferro's AI, and put the
+  // improved text back in the same place.
+  window.__ferroAiGrab = function (nonce) {
+    var T = { el: null, kind: 'none', start: 0, end: 0, range: null };
+    var text = '';
+    var el = deepActive(document);
+    try {
+      if (el && (el.tagName === 'TEXTAREA' || el.tagName === 'INPUT') && isEditable(el)) {
+        T.el = el;
+        if (el.selectionEnd > el.selectionStart) { T.kind = 'field-sel'; T.start = el.selectionStart; T.end = el.selectionEnd; text = el.value.slice(T.start, T.end); }
+        else { T.kind = 'field'; text = el.value; }
+      } else if (el && el.isContentEditable) {
+        var root = el;
+        while (root.parentElement && root.parentElement.isContentEditable) root = root.parentElement;
+        var win = root.ownerDocument.defaultView, sel = win.getSelection();
+        T.el = root;
+        if (sel && !sel.isCollapsed && sel.rangeCount && sel.toString().trim() && root.contains(sel.anchorNode)) { T.kind = 'rich-sel'; T.range = sel.getRangeAt(0).cloneRange(); text = sel.toString(); }
+        else { T.kind = 'rich'; text = root.innerText; }
+      } else {
+        allDocs().some(function (d) {
+          var s = d.defaultView && d.defaultView.getSelection();
+          if (s && !s.isCollapsed) { T.kind = 'selection'; text = s.toString(); return true; }
+          return false;
+        });
+      }
+    } catch (e) {}
+    window.__ferroAiTarget = T;
+    invoke('ai_source', { nonce: nonce, text: String(text || '').slice(0, 60000), kind: T.kind, editable: T.kind !== 'selection' && T.kind !== 'none' }).catch(function () {});
+  };
+  window.__ferroAiApply = function (text) {
+    var T = window.__ferroAiTarget;
+    if (!T || !T.el || !T.el.isConnected) return window.__ferroInsert(text);
+    var el = T.el, doc = el.ownerDocument, win = doc.defaultView;
+    el.focus();
+    if (T.kind === 'field' || T.kind === 'field-sel') {
+      var s = T.kind === 'field' ? 0 : T.start, e = T.kind === 'field' ? el.value.length : T.end;
+      el.setSelectionRange(s, e);
+      if (!doc.execCommand('insertText', false, text)) el.setRangeText(text, s, e, 'end');
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+      el.dispatchEvent(new Event('change', { bubbles: true }));
+      T.kind = 'field-sel'; T.start = s; T.end = s + text.length;
+      return true;
+    }
+    var sel = win.getSelection();
+    var range = T.range;
+    if (T.kind === 'rich' || !range) { range = doc.createRange(); range.selectNodeContents(el); }
+    sel.removeAllRanges();
+    sel.addRange(range);
+    insertText(el, doc, text, 0);
+    return true;
+  };
 
   if (!isWeb) return; // built-in pages: nothing below applies
 

@@ -385,6 +385,17 @@ fn content_builder(app: &AppHandle, label: &str, url: WebviewUrl) -> WebviewBuil
     builder
 }
 
+/// An invisible webview (ScrapBook in-depth capture). The caller closes it.
+pub fn create_hidden_webview(
+    app: &AppHandle,
+    label: &str,
+    url: WebviewUrl,
+) -> Result<Webview, String> {
+    let wv = create_webview_ex(app, label, url, true)?;
+    let _ = wv.hide();
+    Ok(wv)
+}
+
 fn create_webview(app: &AppHandle, label: &str, url: WebviewUrl) -> Result<Webview, String> {
     create_webview_ex(app, label, url, false)
 }
@@ -1234,6 +1245,13 @@ fn on_page_load(app: &AppHandle, wv: Webview, payload: PageLoadPayload<'_>) {
     let url_s = url.to_string();
     let finished = matches!(payload.event(), PageLoadEvent::Finished);
     let label = wv.label().to_string();
+    if label.starts_with("tab-s") {
+        // ScrapBook's invisible capture tabs
+        if finished {
+            crate::scrapbook::page_loaded(app, &label);
+        }
+        return;
+    }
     let mut left_snapshot = false;
     // (tab label the live page should replace, did it end on the page we asked for?)
     let mut live_done: Option<(String, bool)> = None;

@@ -76,6 +76,10 @@ pub struct AppState {
     pub vault: crate::vault::Vault,
     pub clips: crate::clips::Clips,
     pub localsend: std::sync::Arc<crate::localsend::LocalSend>,
+    /// Download all (DownThemAll-style) queue
+    pub dta: crate::bulk::Dta,
+    pub scrap: crate::scrapbook::ScrapBook,
+    pub ai: crate::ai::Ai,
     pub settings: RwLock<Settings>,
     /// WebView2 command-line flags used for every webview this session
     /// (all webviews must share identical flags, so changes apply after restart).
@@ -152,6 +156,7 @@ pub fn init(app: &AppHandle) -> Result<(), String> {
     ));
     let snapshots = crate::snapshot::load_index(&data);
 
+    let scrap = crate::scrapbook::ScrapBook::open(&data);
     app.manage(AppState {
         dirs: Dirs {
             config,
@@ -164,6 +169,9 @@ pub fn init(app: &AppHandle) -> Result<(), String> {
         vault,
         clips,
         localsend,
+        dta: crate::bulk::Dta::new(),
+        scrap,
+        ai: crate::ai::Ai::default(),
         settings: RwLock::new(settings),
         session_args,
         browser: Mutex::new(Browser::default()),

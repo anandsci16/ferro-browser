@@ -25,6 +25,9 @@
     "allow-snapshot-check",
     "allow-save-snapshot",
     "allow-clip-add",
-    "allow-get-shortcuts"
+    "allow-get-shortcuts",
+    "allow-dta-page-links",
+    "allow-scrap-page-data",
+    "allow-ai-source"
   ]
 }

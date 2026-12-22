@@ -25,6 +25,9 @@
                placeholder="Search your pages, or type a URL, intranet name, \\server\share, C:\folder or a favourite keyword">
       </div>
       <button id="btn-star" class="icon" data-icon="star" title="Add to favourites (Ctrl+D)"></button>
+      <button id="btn-ai" class="icon" data-icon="sparkle" title="Offline AI: improve the mail you are writing (Ctrl+Shift+E)"></button>
+      <button id="btn-dta" class="icon" data-icon="download" title="Download all links / attachments on this page (Ctrl+Shift+D)"></button>
+      <button id="btn-scrap" class="icon" data-icon="book" title="ScrapBook: save this page for good, offline (Ctrl+Shift+S)"></button>
       <button id="btn-split" class="icon" data-icon="split" title="Split view: open this page again side by side (Ctrl+\)"></button>
       <button id="btn-clip" class="icon" data-icon="clip" title="Clipboard, shortcut words &amp; phone (Ctrl+Shift+V)"></button>
       <button id="btn-search" class="icon" data-icon="search" title="Search (Ctrl+K): VMA Search on VMA pages, otherwise Ferro's index. Shift+click: Ferro's index"></button>
@@ -88,6 +91,43 @@
         <button class="close" data-close title="Close (Esc)">×</button>
       </div>
       <div id="clip-body"></div>
+    </section>
+
+    <!-- Download all (DownThemAll-style) -->
+    <section class="panel wide" data-panel="dta" hidden>
+      <div class="panel-head">
+        <nav class="subnav" id="dta-nav">
+          <button data-tab="pick">Download all — choose</button>
+          <button data-tab="queue">Downloads <span id="dta-count"></span></button>
+        </nav>
+        <button class="close" data-close title="Close (Esc)">×</button>
+      </div>
+      <div id="dta-body"></div>
+    </section>
+
+    <!-- ScrapBook -->
+    <section class="panel wide" data-panel="scrap" hidden>
+      <div class="panel-head">
+        <nav class="subnav" id="scrap-nav">
+          <button data-tab="library">ScrapBook</button>
+          <button data-tab="capture">Capture this page</button>
+        </nav>
+        <button class="close" data-close title="Close (Esc)">×</button>
+      </div>
+      <div id="scrap-body"></div>
+    </section>
+
+    <!-- offline AI -->
+    <section class="panel wide" data-panel="ai" hidden>
+      <div class="panel-head">
+        <nav class="subnav" id="ai-nav">
+          <button data-tab="write">✨ Improve my text</button>
+          <button data-tab="chat">Chat</button>
+        </nav>
+        <span id="ai-status" class="muted"></span>
+        <button class="close" data-close title="Close (Esc)">×</button>
+      </div>
+      <div id="ai-body"></div>
     </section>
 
     <!-- prompts: open folder / run program / save login -->

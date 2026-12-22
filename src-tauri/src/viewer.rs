@@ -262,6 +262,33 @@ pub fn handle_protocol(app: &AppHandle, req: &Request<Vec<u8>>) -> Response<Vec<
     if action == "live" {
         return respond(204, "text/plain", Vec::new()); // handled in browser.rs on_navigation
     }
+    // ScrapBook pages (+ their edit toolbar)
+    if action == "_ferro" && id == "scrap-tool.js" {
+        return respond(
+            200,
+            "text/javascript; charset=utf-8",
+            crate::scrapbook::tool_js().as_bytes().to_vec(),
+        );
+    }
+    if action == "scrap" {
+        let (code, ctype, body, is_html) =
+            crate::scrapbook::serve(app, req.method().as_str(), id, req.headers(), req.body());
+        let mut b = Response::builder()
+            .status(code)
+            .header(CONTENT_TYPE, ctype)
+            .header("Cache-Control", "no-store");
+        if is_html {
+            // only Ferro's toolbar may run here: captured pages never get their scripts back
+            b = b.header(
+                "Content-Security-Policy",
+                format!(
+                    "script-src {}; object-src 'none'; frame-src 'self'",
+                    doc_url("_ferro/")
+                ),
+            );
+        }
+        return b.body(body).unwrap_or_else(|_| Response::new(Vec::new()));
+    }
     let entry = st.docs.lock().get(id).cloned();
     let Some(entry) = entry else {
         return respond(

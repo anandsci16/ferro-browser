@@ -79,6 +79,24 @@ pub struct Settings {
     pub localsend_auto_hotspot: bool,
     /// type text from the phone straight into the text box that has the cursor
     pub localsend_auto_paste: bool,
+    // ---- Download all
+    /// "" = the Downloads folder
+    pub dta_folder: String,
+    pub dta_mask: String,
+    pub dta_conflict: String,
+    pub dta_concurrency: u32,
+    // ---- offline AI (Ollama)
+    pub ai_url: String,
+    /// "" = the first Qwen model Ollama has
+    pub ai_model: String,
+    pub ai_folder: String,
+    pub ai_start_cmd: String,
+    pub ai_models_dir: String,
+    pub ai_ctx: u32,
+    /// extra instructions for every AI request (signature, style …)
+    pub ai_extra: String,
+    /// start Ollama together with Ferro
+    pub ai_autostart: bool,
 }
 
 impl Default for Settings {
@@ -139,6 +157,18 @@ impl Default for Settings {
             localsend_network: "wifi".into(),
             localsend_auto_hotspot: true,
             localsend_auto_paste: false,
+            dta_folder: String::new(),
+            dta_mask: "*name*.*ext*".into(),
+            dta_conflict: "rename".into(),
+            dta_concurrency: 4,
+            ai_url: "http://127.0.0.1:11434".into(),
+            ai_model: String::new(),
+            ai_folder: String::new(),
+            ai_start_cmd: String::new(),
+            ai_models_dir: String::new(),
+            ai_ctx: 8192,
+            ai_extra: String::new(),
+            ai_autostart: true,
         }
     }
 }
