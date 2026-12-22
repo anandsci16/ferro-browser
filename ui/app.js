@@ -679,7 +679,7 @@ function renderPhone(body) {
       icon('phone'),
       h('div', { class: 'grow' }, h('b', { text: d.alias }), h('div', { class: 'muted', text: `${d.deviceModel || d.deviceType} · ${d.ip}` })))) :
       [h('p', { class: 'note', text: 'Open the LocalSend app on the phone (it announces itself when it starts).' })]),
-    S.received.length ? h('div', { class: 'section-title', text: 'Received from the phone' }) : null,
+    ...(S.received.length ? [h('div', { class: 'section-title', text: 'Received from the phone' })] : []),
     ...S.received.map((f) => h('div', { class: 'clip' },
       h('div', { style: 'flex:1;min-width:0' }, h('div', { class: 'clip-text', text: f.name }),
         h('div', { class: 'clip-meta', text: `📱 ${f.from} · ${ago(f.at)}` })),
