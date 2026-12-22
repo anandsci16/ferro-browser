@@ -203,6 +203,80 @@
     return insertText(el, el.ownerDocument, text, 0);
   };
 
+  // ---------------------------------------------------------------- photos / files from the phone
+  // Ferro's "Attach to page": put the files into the page's upload box (like choosing them
+  // with Browse…), or a picture into the editor you are typing in.
+  var lastFileInput = null;
+  document.addEventListener('pointerdown', function (e) {
+    var t = e.target && e.target.closest ? e.target.closest('input[type=file],label') : null;
+    if (t && t.tagName === 'LABEL' && t.control && t.control.type === 'file') t = t.control;
+    if (t && t.tagName === 'INPUT') lastFileInput = t;
+  }, true);
+  function allDocs() {
+    var docs = [document];
+    var frames = document.querySelectorAll('iframe,frame');
+    for (var i = 0; i < frames.length && i < 40; i++) {
+      try { if (frames[i].contentDocument) docs.push(frames[i].contentDocument); } catch (e) {}
+    }
+    return docs;
+  }
+  function pickFileInput() {
+    var act = deepActive(document);
+    if (act && act.tagName === 'INPUT' && act.type === 'file' && !act.disabled) return act;
+    if (lastFileInput && lastFileInput.isConnected && !lastFileInput.disabled) return lastFileInput;
+    var visible = [], hidden = [];
+    allDocs().forEach(function (d) {
+      Array.prototype.forEach.call(d.querySelectorAll('input[type=file]'), function (inp) {
+        if (inp.disabled) return;
+        var r = inp.getBoundingClientRect();
+        (r.width > 0 && r.height > 0 ? visible : hidden).push(inp);
+      });
+    });
+    return visible[0] || hidden[0] || null;
+  }
+  window.__ferroAttach = function (list) {
+    var files = (list || []).map(function (f) {
+      var bin = atob(f.b64), u8 = new Uint8Array(bin.length);
+      for (var i = 0; i < bin.length; i++) u8[i] = bin.charCodeAt(i);
+      return new File([u8], f.name, { type: f.type || 'application/octet-stream', lastModified: Date.now() });
+    });
+    if (!files.length) return;
+    var inp = pickFileInput();
+    if (inp) {
+      var dt = new DataTransfer();
+      if (inp.multiple && inp.files) Array.prototype.forEach.call(inp.files, function (f) { dt.items.add(f); });
+      (inp.multiple ? files : files.slice(0, 1)).forEach(function (f) { dt.items.add(f); });
+      inp.files = dt.files;
+      inp.dispatchEvent(new Event('input', { bubbles: true }));
+      inp.dispatchEvent(new Event('change', { bubbles: true }));
+      try {
+        var box = inp.getBoundingClientRect().width ? inp : (inp.closest('label,form,td,div') || inp);
+        box.scrollIntoView({ block: 'center' });
+        var old = box.style.outline;
+        box.style.outline = '3px solid #2563eb';
+        setTimeout(function () { box.style.outline = old; }, 1800);
+      } catch (e) {}
+      var note = (!inp.multiple && files.length > 1) ? 'attach-one' : 'attach-ok';
+      invoke('content_shortcut', { action: note, url: null }).catch(function () {});
+      return;
+    }
+    var ed = deepActive(document);
+    var imgs = files.filter(function (f) { return /^image\/(jpeg|png|gif|webp|bmp)$/.test(f.type); });
+    if (ed && ed.isContentEditable && imgs.length) {
+      var doc = ed.ownerDocument;
+      imgs.forEach(function (f) {
+        var r = new FileReader();
+        r.onload = function () {
+          ed.focus();
+          doc.execCommand('insertHTML', false, '<img src="' + r.result + '" style="max-width:100%">');
+        };
+        r.readAsDataURL(f);
+      });
+      return;
+    }
+    invoke('content_shortcut', { action: 'attach-none', url: null }).catch(function () {});
+  };
+
   // ---------------------------------------------------------------- links
   function isPathLink(h) {
     return /^file:/i.test(h) || /^\\\\[^\\]/.test(h) || /^[a-zA-Z]:[\\/]/.test(h);

@@ -11,7 +11,7 @@ const S = {
   dialogs: [], dialog: null,
   settingsTab: 'favorites', favDraft: [], logins: [], editingLogin: null,
   split: null, clipTab: 'clips', clips: [], words: [], wordsDraft: null, devices: [], ls: null,
-  clipFilter: '', sendTo: null, dataFolder: null,
+  clipFilter: '', sendTo: null, dataFolder: null, hotspot: null, hotspotBusy: false, received: [],
 };
 
 const $ = (q, root = document) => root.querySelector(q);
@@ -75,6 +75,7 @@ const isInternal = (u) => !u || /^https?:\/\/tauri\.localhost\//.test(u) || u.st
 const isDoc = (u) => /rbdoc/.test(u || '');
 const shownUrl = (u) => (!u || isInternal(u) || isDoc(u)) ? '' : u;
 const activeTab = () => S.tabs.find((t) => t.id === S.active);
+const isBookmarklet = (t) => /^\s*javascript:/i.test(t || '');
 const kindIcon = (k) => (k === 'folder' ? 'folder' : k === 'program' ? 'app' : k === 'file' ? 'file' : 'globe');
 
 function tabTitle(t) {
@@ -202,13 +203,13 @@ function renderFavs() {
   const box = $('#favs');
   box.replaceChildren(...S.favorites.map((f, i) => h('button', {
     class: 'fav',
-    title: `${f.name}\n${f.target}${i < 9 ? `\nAlt+${i + 1}` : ''}${f.keyword ? `\nKeyword: ${f.keyword}` : ''}${f.warm ? '\nKept pre-loaded for instant opening' : ''}`,
+    title: `${f.name}\n${isBookmarklet(f.target) ? 'Bookmarklet: runs on the page you are looking at' : f.target}${i < 9 ? `\nAlt+${i + 1}` : ''}${f.keyword ? `\nKeyword: ${f.keyword}` : ''}${f.warm ? '\nKept pre-loaded for instant opening' : ''}`,
     onclick: (e) => openFav(f.id, e.ctrlKey || e.shiftKey),
     onauxclick: (e) => { if (e.button === 1) openFav(f.id, true); },
     oncontextmenu: (e) => { e.preventDefault(); openSettings('favorites'); },
   },
   i < 9 ? h('span', { class: 'fav-n', text: String(i + 1) }) : null,
-  icon(kindIcon(f.kind)),
+  icon(isBookmarklet(f.target) ? 'bolt' : kindIcon(f.kind)),
   h('span', { class: 'fav-name', text: f.name }),
   f.warm ? h('span', { class: 'warm', text: '⚡' }) : null)));
   if (!S.favorites.length) {
@@ -538,6 +539,23 @@ async function sendToPhone(text) {
   try { toast(await invoke('localsend_send', { fingerprint: fp, text })); } catch (e) { fail(e); }
 }
 
+async function runBookmarklet(code) {
+  await closeOverlay();
+  invoke('run_bookmarklet', { code }).catch(fail);
+}
+
+async function saveBookmarklet(code) {
+  const name = /vma[_-]?ds|vma search/i.test(code) ? 'VMA Search' : 'Bookmarklet';
+  const list = [...S.favorites, { id: '', name, target: code.trim(), kind: 'url', keyword: '', args: '', warm: false }];
+  try {
+    S.favorites = await invoke('save_favorites', { favorites: list });
+    renderFavs();
+    toastActions(`★ “${name}” is on the favourites bar — click it on any page to run it.`, [
+      ['Rename', () => openSettings('favorites')],
+    ], 10000);
+  } catch (e) { fail(e); }
+}
+
 function renderClips(body) {
   const search = h('input', {
     class: 'big-input', placeholder: 'Search copied text', value: S.clipFilter, spellcheck: 'false',
@@ -553,6 +571,8 @@ function renderClips(body) {
         h('div', { style: 'flex:1;min-width:0' }, txt,
           h('div', { class: 'clip-meta', text: `${c.pinned ? '📌 pinned · ' : ''}${srcLabel(c.source)} · ${ago(c.at)} · ${c.text.length} chars` })),
         h('div', { class: 'clip-actions' },
+          isBookmarklet(c.text) ? h('button', { class: 'chip', text: '▶ Run', title: 'Run this bookmarklet on the current page', onclick: () => runBookmarklet(c.text) }) : null,
+          isBookmarklet(c.text) ? h('button', { class: 'chip', text: '★ Save', title: 'Save on the favourites bar', onclick: () => saveBookmarklet(c.text) }) : null,
           h('button', { class: 'chip', text: 'Copy', onclick: () => useText(c.text, 'copy') }),
           h('button', { class: 'chip', text: 'Paste into page', title: 'Types it where the cursor is in the page', onclick: () => useText(c.text, 'insert') }),
           h('button', { class: 'chip', text: '📱 Send', title: 'Send to phone (LocalSend)', onclick: () => sendToPhone(c.text) }),
@@ -601,13 +621,48 @@ function renderPhone(body) {
   if (!S.sendTo && devs.length) S.sendTo = devs[0].fingerprint;
   const box = h('textarea', { id: 'send-text', placeholder: 'Text to send to the phone' });
   const t = activeTab();
+  const nets = ls.networks || [];
+  const hs = S.hotspot;
+  const hsOn = (hs && hs.state === 'on') || nets.some((n) => n.hotspot);
+  const wifiNet = nets.find((n) => !n.hotspot);
+  const setHotspot = async (action) => {
+    S.hotspotBusy = true; renderClip();
+    try { S.hotspot = await invoke('hotspot', { action }); } catch (e) { fail(e); }
+    S.hotspotBusy = false;
+    S.ls = await invoke('localsend_info').catch(() => S.ls);
+    renderClip();
+    if (S.hotspot && S.hotspot.error) toast('Hotspot: ' + S.hotspot.error);
+  };
+  if (ls.running && !hs && !S.hotspotBusy) {
+    S.hotspotBusy = true;
+    invoke('hotspot', { action: 'status' }).then((r) => { S.hotspot = r; }).catch((e) => { S.hotspot = { state: 'unknown', error: String(e) }; }).finally(() => { S.hotspotBusy = false; if (S.overlay === 'clip' && S.clipTab === 'phone') renderClip(); });
+  }
+  const netCard = h('div', { class: 'card' },
+    h('b', { text: ls.wifiOnly ? 'Network (Wi-Fi only — the ship / office LAN is never used)' : 'Network (all adapters)' }),
+    h('div', { class: 'muted', text: nets.length
+      ? nets.map((n) => `${n.hotspot ? 'PC hotspot' : n.wifi ? 'Wi-Fi' : n.name} ${n.ip}`).join(' · ')
+      : 'No Wi-Fi network connected.' }),
+    hsOn && hs && hs.ssid ? h('div', { class: 'hotspot' },
+      h('div', { class: 'qr', html: hs.qrSvg || '' }),
+      h('div', null,
+        h('div', { class: 'section-title', style: 'margin-top:0', text: 'PC hotspot is on' }),
+        h('div', null, 'Network: ', h('b', { text: hs.ssid })),
+        h('div', null, 'Password: ', h('b', { class: 'mono', text: hs.passphrase })),
+        h('div', { class: 'muted', text: `${hs.clients || 0} device(s) connected` }),
+        h('p', { class: 'note', text: 'iPhone: point the Camera at the code (or Settings → Wi-Fi → this network), then open LocalSend. The iPhone keeps using mobile data for the internet.' }))) : null,
+    h('div', { class: 'toolbar-row' },
+      S.hotspotBusy ? h('span', { class: 'muted', text: 'Asking Windows…' })
+        : hsOn ? h('button', { class: 'btn', text: 'Stop PC hotspot', onclick: () => setHotspot('stop') })
+          : h('button', { class: 'btn' + (wifiNet ? '' : ' primary'), text: 'Start PC hotspot', title: 'Windows Mobile hotspot on this PC, so the phone can join it directly', onclick: () => setHotspot('start') }),
+      hs && hs.error ? h('span', { class: 'warn-text', text: hs.error }) : null));
   body.append(
+    netCard,
     h('div', { class: 'card' },
       h('div', null, h('span', { class: 'status-dot' + (ls.running ? '' : ' off') }),
         h('b', { text: ls.running ? `Ferro is visible on your phones as “${ls.name}”` : 'LocalSend is off' }),
         ls.running ? h('span', { class: 'muted', text: `  · port ${ls.port}` }) : null),
       h('p', { class: 'note', text: ls.running
-        ? 'On the phone open LocalSend → Send → Text, type or paste, then tap this PC. The text pops up here, is copied to the clipboard and kept in Clipboard. Files go to Downloads\\LocalSend. Phone and PC must be on the same network; if the PC is not listed, allow Ferro in the Windows Firewall prompt (private networks).'
+        ? 'On the iPhone open LocalSend → Send → Text / Photos, then tap this PC. Text pops up here (copied + kept in Clipboard); photos and files get “Attach to page” and are saved in Downloads\\LocalSend. Not listed on the iPhone? Both must be on the same Wi-Fi or the PC hotspot; allow Ferro in the Windows Firewall prompt; on the iPhone allow LocalSend under Settings → Privacy → Local Network.'
         : 'Switch it on in ⚙ → Settings → Clipboard & phone, then restart Ferro.' })),
     h('div', { class: 'section-title', text: devs.length ? 'Phones found' : 'No phones found yet' }),
     ...(devs.length ? devs.map((d) => h('label', { class: 'device' },
@@ -615,6 +670,14 @@ function renderPhone(body) {
       icon('phone'),
       h('div', { class: 'grow' }, h('b', { text: d.alias }), h('div', { class: 'muted', text: `${d.deviceModel || d.deviceType} · ${d.ip}` })))) :
       [h('p', { class: 'note', text: 'Open the LocalSend app on the phone (it announces itself when it starts).' })]),
+    S.received.length ? h('div', { class: 'section-title', text: 'Received from the phone' }) : null,
+    ...S.received.map((f) => h('div', { class: 'clip' },
+      h('div', { style: 'flex:1;min-width:0' }, h('div', { class: 'clip-text', text: f.name }),
+        h('div', { class: 'clip-meta', text: `📱 ${f.from} · ${ago(f.at)}` })),
+      h('div', { class: 'clip-actions' },
+        h('button', { class: 'chip', text: '📎 Attach to page', onclick: async () => { await closeOverlay(); invoke('attach_to_page', { paths: [f.path] }).catch(fail); } }),
+        h('button', { class: 'chip', text: 'Open', onclick: () => invoke('open_path', { path: f.path }).catch(fail) }),
+        h('button', { class: 'chip', text: 'Show in folder', onclick: () => invoke('reveal_path', { path: f.path }) })))),
     h('div', { class: 'section-title', text: 'Send text to the phone' }),
     box,
     h('div', { class: 'toolbar-row' },
@@ -795,7 +858,10 @@ const SETTINGS_FORM = [
     ['localsendEnabled', 'bool', 'LocalSend: show Ferro on phones in the network', 'Restart needed. Windows asks once to allow Ferro through the firewall — allow it for private networks.'],
     ['localsendName', 'text', 'Name shown on the phone', 'Empty = Ferro (computer name). Restart needed.'],
     ['localsendAutoCopy', 'bool', 'Put text from the phone straight on the clipboard'],
-    ['localsendAcceptFiles', 'bool', 'Accept files from the phone (saved to Downloads\\LocalSend)'],
+    ['localsendAcceptFiles', 'bool', 'Accept files and photos from the phone (saved to Downloads\\LocalSend)'],
+    ['localsendNetwork', 'select', 'LocalSend network', 'Wi-Fi only keeps the phone off the ship / office LAN.', [['wifi', 'Wi-Fi and PC hotspot only'], ['all', 'All networks (LAN too)']]],
+    ['localsendAutoHotspot', 'bool', 'Start the PC hotspot when Wi-Fi is not connected', 'So the iPhone can always reach Ferro, without internet.'],
+    ['localsendAutoPaste', 'bool', 'Type text from the phone straight into the text box you are in', 'Off = it pops up with a “Paste into page” button.'],
   ]],
 ];
 
@@ -998,14 +1064,38 @@ async function init() {
   await listen('clips', (e) => { S.clips = e.payload; if (S.overlay === 'clip' && S.clipTab === 'clips') renderClip(); });
   await listen('localsend-devices', (e) => { S.devices = e.payload; if (S.overlay === 'clip') renderClip(); });
   await listen('localsend-text', (e) => {
-    const { from, text, copied } = e.payload;
-    S.clips = [{ id: '', text, pinned: false, at: Date.now() / 1000, source: 'phone' }, ...S.clips.filter((c) => c.text !== text)];
-    const preview = text.replace(/\s+/g, ' ').slice(0, 80);
-    toastActions(`📱 ${from}: ${preview}${copied ? '  (copied)' : ''}`, [
-      ['Paste into page', () => invoke('use_text', { text, mode: 'insert' }).catch(fail)],
+    const { from, text, copied, pasted, bookmarklet } = e.payload;
+    const preview = text.replace(/\s+/g, ' ').slice(0, 70);
+    if (bookmarklet) {
+      toastActions(`📱 Bookmarklet from ${from}`, [
+        ['▶ Run on this page', () => runBookmarklet(text)],
+        ['★ Save to favourites', () => saveBookmarklet(text)],
+      ], 30000);
+      return;
+    }
+    toastActions(`📱 ${from}: ${preview}${pasted ? '  (typed into the page)' : copied ? '  (copied)' : ''}`, [
+      pasted ? null : ['Paste into page', () => invoke('use_text', { text, mode: 'insert' }).catch(fail)],
       copied ? null : ['Copy', () => invoke('use_text', { text, mode: 'copy' }).then(() => toast('Copied')).catch(fail)],
       ['Clipboard', () => openClip('clips')],
-    ].filter(Boolean), 15000);
+    ].filter(Boolean), 20000);
+  });
+  await listen('localsend-files', (e) => {
+    const { from, files } = e.payload;
+    S.received = [...files.map((f) => ({ ...f, from, at: Date.now() / 1000 })), ...S.received].slice(0, 30);
+    if (S.overlay === 'clip' && S.clipTab === 'phone') renderClip();
+    const n = files.length;
+    const imgs = files.filter((f) => f.image).length;
+    const what = imgs === n ? `${n} photo${n > 1 ? 's' : ''}` : `${n} file${n > 1 ? 's' : ''}`;
+    toastActions(`📱 ${what} from ${from}`, [
+      ['📎 Attach to page', () => invoke('attach_to_page', { paths: files.map((f) => f.path) }).catch(fail)],
+      n === 1 ? ['Open', () => invoke('open_path', { path: files[0].path }).catch(fail)] : null,
+      ['Show in folder', () => invoke('reveal_path', { path: files[n - 1].path })],
+    ].filter(Boolean), 60000);
+  });
+  await listen('hotspot', (e) => { S.hotspot = e.payload; if (S.overlay === 'clip' && S.clipTab === 'phone') renderClip(); });
+  await listen('localsend-network', (e) => {
+    if (S.ls) S.ls.networks = e.payload;
+    if (S.overlay === 'clip' && S.clipTab === 'phone') renderClip();
   });
   await listen('favorites', (e) => { S.favorites = e.payload; renderFavs(); });
   await listen('toast', (e) => toast(e.payload.message, e.payload.path));

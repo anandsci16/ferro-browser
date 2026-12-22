@@ -383,13 +383,17 @@ fn normalize_favorite(mut f: Favorite) -> Option<Favorite> {
     if f.kind == FavKind::Auto {
         f.kind = detect_kind(&f.target);
     }
-    if f.kind == FavKind::Url && !is_http(&f.target) {
+    let bookmarklet = f.target.to_ascii_lowercase().starts_with("javascript:");
+    if bookmarklet {
+        f.kind = FavKind::Url;
+    }
+    if f.kind == FavKind::Url && !is_http(&f.target) && !bookmarklet {
         f.target = format!("https://{}", f.target.trim_start_matches("//"));
     }
     if f.name.trim().is_empty() {
         f.name = f.target.clone();
     }
-    f.warm = f.warm && f.kind == FavKind::Url;
+    f.warm = f.warm && f.kind == FavKind::Url && !bookmarklet;
     Some(f)
 }
 
@@ -469,6 +473,10 @@ pub async fn open_favorite_by_id(app: &AppHandle, id: &str, new_tab: bool) -> Re
         .find(|f| f.id == id)
         .cloned()
         .ok_or("favourite not found")?;
+    if fav.target.to_ascii_lowercase().starts_with("javascript:") {
+        // a bookmarklet: run it on the page you're looking at
+        return browser::run_bookmarklet(app, &fav.target);
+    }
     match fav.kind {
         FavKind::Url | FavKind::Auto => browser::open_url(app, &fav.target, new_tab).await,
         FavKind::Folder | FavKind::Program | FavKind::File => {
@@ -653,12 +661,13 @@ pub async fn split_swap(app: AppHandle) -> Result<(), String> {
 pub async fn page_search(app: AppHandle) -> Result<(), String> {
     let tab = app.state::<AppState>().browser.lock().active_tab().cloned();
     match tab {
-        Some(t) if is_http(&t.url) => {
+        Some(t) if is_http(&t.url) && !crate::util::is_app_url(&t.url) => {
             let wv = app.get_webview(&t.label).ok_or("no tab")?;
             let _ = wv.set_focus();
             wv.eval(
                 "window.__ferroSearchKey ? window.__ferroSearchKey() : \
-                 window.__TAURI_INTERNALS__.invoke('content_shortcut',{action:'ferro-search',url:null})",
+                 (window.__TAURI_INTERNALS__ && \
+                 window.__TAURI_INTERNALS__.invoke('content_shortcut',{action:'ferro-search',url:null}))",
             )
             .map_err(err)
         }
@@ -757,6 +766,9 @@ pub struct LocalSendInfo {
     pub port: u16,
     pub running: bool,
     pub devices: Vec<crate::localsend::Device>,
+    /// adapters LocalSend uses right now (Wi-Fi / hotspot)
+    pub networks: Vec<crate::netinfo::NetIf>,
+    pub wifi_only: bool,
 }
 
 #[tauri::command]
@@ -767,7 +779,85 @@ pub fn localsend_info(state: State<'_, AppState>) -> LocalSendInfo {
         port: *ls.port.lock(),
         running: *ls.running.lock(),
         devices: ls.device_list(),
+        networks: ls.interfaces(),
+        wifi_only: state.settings.read().localsend_network != "all",
     }
+}
+
+/// action: "status", "start" or "stop" (the Windows Mobile hotspot on this PC)
+#[tauri::command]
+pub async fn hotspot(
+    app: AppHandle,
+    action: String,
+) -> Result<crate::hotspot::HotspotInfo, String> {
+    tauri::async_runtime::spawn_blocking(move || crate::localsend::hotspot_action(&app, &action))
+        .await
+        .map_err(err)
+}
+
+/// Put files received from the phone into the page's upload box (or picture into the editor).
+#[tauri::command]
+pub async fn attach_to_page(app: AppHandle, paths: Vec<String>) -> Result<(), String> {
+    use base64::Engine;
+    const MAX: u64 = 25 * 1024 * 1024;
+    let allowed = app.state::<AppState>().dirs.downloads.join("LocalSend");
+    let allowed = std::fs::canonicalize(&allowed).unwrap_or(allowed);
+    let mut files = Vec::new();
+    for p in paths.iter().take(20) {
+        let path = std::fs::canonicalize(p).map_err(err)?;
+        // only files that came in through LocalSend
+        if !path.starts_with(&allowed) {
+            return Err("Only files received from the phone can be attached this way.".into());
+        }
+        let len = std::fs::metadata(&path).map_err(err)?.len();
+        if len > MAX {
+            return Err(format!(
+                "{} is too big to attach this way (over 25 MB). Use the page's own Browse… button: the file is in Downloads\\LocalSend.",
+                path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()
+            ));
+        }
+        let bytes = std::fs::read(&path).map_err(err)?;
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| "file".into());
+        let mime = match crate::util::ext_of(&name).as_str() {
+            "jpg" | "jpeg" => "image/jpeg",
+            "png" => "image/png",
+            "gif" => "image/gif",
+            "webp" => "image/webp",
+            "heic" => "image/heic",
+            "heif" => "image/heif",
+            "bmp" => "image/bmp",
+            "pdf" => "application/pdf",
+            "txt" => "text/plain",
+            "mp4" => "video/mp4",
+            "mov" => "video/quicktime",
+            "doc" => "application/msword",
+            "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            "xls" => "application/vnd.ms-excel",
+            "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            _ => "application/octet-stream",
+        }
+        .to_string();
+        files.push(serde_json::json!({
+            "name": name,
+            "type": mime,
+            "b64": base64::engine::general_purpose::STANDARD.encode(bytes),
+        }));
+    }
+    let wv = browser::active_webview(&app).ok_or("no tab")?;
+    let _ = wv.set_focus();
+    let js = format!(
+        "window.__ferroAttach ? window.__ferroAttach({}) : alert('Open the page with the upload box first.')",
+        serde_json::to_string(&files).map_err(err)?
+    );
+    wv.eval(js).map_err(err)
+}
+
+#[tauri::command]
+pub async fn run_bookmarklet(app: AppHandle, code: String) -> Result<(), String> {
+    browser::run_bookmarklet(&app, &code)
 }
 
 #[tauri::command]

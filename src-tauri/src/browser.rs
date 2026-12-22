@@ -548,6 +548,36 @@ pub fn active_webview(app: &AppHandle) -> Option<Webview> {
     active_label(app).and_then(|l| app.get_webview(&l))
 }
 
+/// Run a bookmarklet ("javascript:…") on the page in the active tab, like clicking it
+/// on a bookmarks bar. Only ever runs because you clicked it.
+pub fn run_bookmarklet(app: &AppHandle, code: &str) -> Result<(), String> {
+    let trimmed = code.trim();
+    let body = trimmed
+        .get(..11)
+        .filter(|p| p.eq_ignore_ascii_case("javascript:"))
+        .map(|_| &trimmed[11..])
+        .ok_or("Not a bookmarklet (it must start with javascript:)")?;
+    // bookmarklets are URL-encoded (%7B…); browsers decode them once before running
+    let js = crate::util::percent_decode(body);
+    let tab = app
+        .state::<AppState>()
+        .browser
+        .lock()
+        .active_tab()
+        .cloned()
+        .ok_or("no tab")?;
+    if !is_http(&tab.url) || is_app_url(&tab.url) {
+        return Err("Open the web page first, then run the bookmarklet on it.".into());
+    }
+    let wv = app.get_webview(&tab.label).ok_or("tab is gone")?;
+    let _ = wv.set_focus();
+    // same as a bookmark click; errors go to the page console (F12)
+    wv.eval(format!(
+        "try{{\n{js}\n}}catch(e){{console.error('Bookmarklet:',e)}}"
+    ))
+    .map_err(|e| e.to_string())
+}
+
 fn navigate_label(app: &AppHandle, label: &str, url: &str) -> Result<(), String> {
     let parsed = Url::parse(url).map_err(|e| e.to_string())?;
     let wv = app

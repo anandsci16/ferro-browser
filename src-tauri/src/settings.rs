@@ -73,6 +73,12 @@ pub struct Settings {
     pub localsend_name: String,
     pub localsend_auto_copy: bool,
     pub localsend_accept_files: bool,
+    /// "wifi" = only the Wi-Fi adapter and the PC hotspot (never the wired LAN), "all"
+    pub localsend_network: String,
+    /// start the Windows hotspot when Wi-Fi is not connected to any network
+    pub localsend_auto_hotspot: bool,
+    /// type text from the phone straight into the text box that has the cursor
+    pub localsend_auto_paste: bool,
 }
 
 impl Default for Settings {
@@ -130,6 +136,9 @@ impl Default for Settings {
             localsend_name: String::new(),
             localsend_auto_copy: true,
             localsend_accept_files: true,
+            localsend_network: "wifi".into(),
+            localsend_auto_hotspot: true,
+            localsend_auto_paste: false,
         }
     }
 }

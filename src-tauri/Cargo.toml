@@ -46,10 +46,14 @@ arboard = "3"
 tiny_http = "0.12"
 socket2 = { version = "0.5", features = ["all"] }
 if-addrs = "0.13"
+# Join-the-hotspot QR code for the iPhone camera
+qrcode = { version = "0.14", default-features = false, features = ["svg"] }
 
 # Older versions kept passwords in the OS credential store; read once to migrate them
 [target.'cfg(windows)'.dependencies]
 keyring = { version = "3", features = ["windows-native"] }
+# which adapter is Wi-Fi / the hotspot (LocalSend "Wi-Fi only")
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_Networking_WinSock"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 keyring = { version = "3", features = ["apple-native"] }

@@ -505,6 +505,19 @@ pub async fn content_shortcut(
     }
     match action.as_str() {
         "focus" => crate::browser::pane_focused(&app, &label),
+        "attach-ok" | "attach-one" | "attach-none" => {
+            use tauri::Emitter;
+            let message = match action.as_str() {
+                "attach-ok" => "📎 Attached — check the page, then press its Upload / Send button.",
+                "attach-one" => "📎 This upload box takes one file: the first one was attached.",
+                _ => "📎 No upload box on this page. Click the page's Browse / Attach button first, or use “Show in folder” (Downloads\\LocalSend).",
+            };
+            let _ = app.emit_to(
+                crate::browser::UI_LABEL,
+                "toast",
+                serde_json::json!({ "message": message, "path": null }),
+            );
+        }
         "new-tab" => {
             crate::browser::create_tab(&app, None, true)?;
         }

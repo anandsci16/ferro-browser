@@ -52,6 +52,9 @@
     "allow-save-shortcuts",
     "allow-localsend-info",
     "allow-localsend-send",
-    "allow-data-location"
+    "allow-data-location",
+    "allow-hotspot",
+    "allow-attach-to-page",
+    "allow-run-bookmarklet"
   ]
 }

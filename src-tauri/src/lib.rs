@@ -17,9 +17,11 @@ mod docx;
 mod downloads;
 mod extract;
 mod history;
+mod hotspot;
 mod indexer;
 mod launcher;
 mod localsend;
+mod netinfo;
 mod settings;
 mod sheets;
 mod snapshot;
@@ -86,6 +88,9 @@ pub fn run() {
             commands::localsend_info,
             commands::localsend_send,
             commands::data_location,
+            commands::hotspot,
+            commands::attach_to_page,
+            commands::run_bookmarklet,
             // called from web pages (see capabilities/content-remote.json)
             content::ingest_page,
             content::ingest_child,

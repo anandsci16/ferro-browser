@@ -51,6 +51,9 @@ const COMMANDS: &[&str] = &[
     "localsend_info",
     "localsend_send",
     "data_location",
+    "hotspot",
+    "attach_to_page",
+    "run_bookmarklet",
     // called from inside web pages by the injected content script
     "ingest_page",
     "ingest_child",

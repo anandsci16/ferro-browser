@@ -7,18 +7,24 @@
 //! * Files you send are saved to Downloads\LocalSend.
 //! * You can send text / the current page link to any phone listed under 📋 → LocalSend.
 //!
+//! * "Wi-Fi only" (default): Ferro announces, listens and answers only on the Wi-Fi adapter
+//!   and the PC's own hotspot, never on the wired LAN. When Wi-Fi is not connected to any
+//!   network, Ferro starts the Windows hotspot so the phone can join the PC directly.
+//!
 //! Ferro serves plain HTTP on the LAN (LocalSend's "encryption off" mode); phones that use
 //! HTTPS are still reachable for sending (their self-signed certificate is accepted).
 
+use crate::netinfo::NetIf;
 use crate::state::AppState;
 use crate::util::{now_secs, sanitize_filename, short_id};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager};
 
@@ -51,6 +57,8 @@ struct Session {
     ip: IpAddr,
     files: HashMap<String, Upload>,
     created: Instant,
+    /// files saved so far: (path, name)
+    saved: Vec<(String, String)>,
 }
 
 pub struct LocalSend {
@@ -61,6 +69,14 @@ pub struct LocalSend {
     pub devices: Mutex<HashMap<String, Device>>,
     sessions: Mutex<HashMap<String, Session>>,
     client: reqwest::Client,
+    /// network adapters LocalSend may use (refreshed every few seconds)
+    ifaces: Mutex<Vec<NetIf>>,
+    udp: Mutex<Option<Arc<UdpSocket>>>,
+    joined: Mutex<HashSet<Ipv4Addr>>,
+    /// you switched the hotspot off yourself: don't start it again automatically
+    pub hotspot_manual_off: Mutex<bool>,
+    hotspot_last_try: Mutex<Option<Instant>>,
+    pub hotspot_busy: Mutex<bool>,
 }
 
 #[derive(Serialize, Deserialize, Default)]
@@ -92,7 +108,25 @@ impl LocalSend {
             devices: Mutex::new(HashMap::new()),
             sessions: Mutex::new(HashMap::new()),
             client,
+            ifaces: Mutex::new(Vec::new()),
+            udp: Mutex::new(None),
+            joined: Mutex::new(HashSet::new()),
+            hotspot_manual_off: Mutex::new(false),
+            hotspot_last_try: Mutex::new(None),
+            hotspot_busy: Mutex::new(false),
         }
+    }
+
+    /// Is this address on a network LocalSend may use?
+    pub fn ip_allowed(&self, ip: IpAddr) -> bool {
+        match ip {
+            IpAddr::V4(v4) => self.ifaces.lock().iter().any(|i| i.contains(v4)),
+            IpAddr::V6(_) => false,
+        }
+    }
+
+    pub fn interfaces(&self) -> Vec<NetIf> {
+        self.ifaces.lock().clone()
     }
 
     fn info(&self, announce: Option<bool>) -> Value {
@@ -118,6 +152,11 @@ impl LocalSend {
             .lock()
             .values()
             .filter(|d| now_secs() - d.last_seen < 15 * 60)
+            .filter(|d| {
+                d.ip.parse::<IpAddr>()
+                    .map(|ip| self.ip_allowed(ip))
+                    .unwrap_or(false)
+            })
             .cloned()
             .collect();
         v.sort_by(|a, b| b.last_seen.cmp(&a.last_seen));
@@ -173,6 +212,7 @@ pub fn start(app: AppHandle) {
         return;
     }
     let me = ls(&app);
+    refresh_interfaces(&app);
     // HTTP server: 53317, or the next free port if the LocalSend app itself runs here
     let mut server = None;
     for port in PORT..PORT + 4 {
@@ -209,6 +249,10 @@ pub fn start(app: AppHandle) {
         .spawn(move || {
             let mut n = 0u32;
             loop {
+                refresh_interfaces(&app_announce);
+                if n == 2 || (n > 2 && n % 6 == 0) {
+                    maybe_auto_hotspot(&app_announce);
+                }
                 announce(&app_announce, true);
                 n += 1;
                 // often right after start, then a steady signal every 10 s
@@ -218,34 +262,124 @@ pub fn start(app: AppHandle) {
         .ok();
 }
 
-fn ipv4_interfaces() -> Vec<Ipv4Addr> {
-    if_addrs::get_if_addrs()
-        .map(|list| {
-            list.into_iter()
-                .filter(|i| !i.is_loopback())
-                .filter_map(|i| match i.ip() {
-                    IpAddr::V4(v4) if !v4.is_link_local() => Some(v4),
-                    _ => None,
-                })
-                .collect()
-        })
-        .unwrap_or_default()
+/// Re-read the adapters; "Wi-Fi only" keeps the Wi-Fi adapter and the hotspot.
+/// Returns true when the list changed.
+fn refresh_interfaces(app: &AppHandle) -> bool {
+    let wifi_only = app.state::<AppState>().settings.read().localsend_network != "all";
+    let list: Vec<NetIf> = crate::netinfo::interfaces()
+        .into_iter()
+        .filter(|i| !wifi_only || i.wifi)
+        .collect();
+    let me = ls(app);
+    let changed = *me.ifaces.lock() != list;
+    if changed {
+        *me.ifaces.lock() = list.clone();
+        // listen for phones on adapters that just appeared (e.g. the hotspot was started)
+        if let Some(udp) = me.udp.lock().clone() {
+            let mut joined = me.joined.lock();
+            // adapters that went away (hotspot stopped) must be joined again when they return
+            joined.retain(|ip| list.iter().any(|i| i.ip == *ip));
+            for i in &list {
+                if joined.insert(i.ip) {
+                    let _ = udp.join_multicast_v4(&MULTICAST, &i.ip);
+                }
+            }
+        }
+        let _ = app.emit_to(crate::browser::UI_LABEL, "localsend-network", list);
+    }
+    changed
+}
+
+fn ipv4_interfaces(app: &AppHandle) -> Vec<Ipv4Addr> {
+    ls(app).ifaces.lock().iter().map(|i| i.ip).collect()
+}
+
+/// Start the Windows hotspot when Wi-Fi is not connected (setting "auto hotspot").
+fn maybe_auto_hotspot(app: &AppHandle) {
+    let (auto, wifi_only) = {
+        let s = app.state::<AppState>().settings.read();
+        (s.localsend_auto_hotspot, s.localsend_network != "all")
+    };
+    let me = ls(app);
+    if !auto || !wifi_only || *me.hotspot_manual_off.lock() || *me.hotspot_busy.lock() {
+        return;
+    }
+    if !me.ifaces.lock().is_empty() {
+        return; // Wi-Fi connected, or the hotspot already runs
+    }
+    {
+        let mut last = me.hotspot_last_try.lock();
+        if (*last).is_some_and(|t| t.elapsed() < Duration::from_secs(120)) {
+            return;
+        }
+        *last = Some(Instant::now());
+    }
+    *me.hotspot_busy.lock() = true;
+    let info = crate::hotspot::run("start");
+    *me.hotspot_busy.lock() = false;
+    refresh_interfaces(app);
+    let _ = app.emit_to(crate::browser::UI_LABEL, "hotspot", info.clone());
+    if info.state == "on" {
+        toast(
+            app,
+            format!(
+                "📶 Wi-Fi not connected, so Ferro started the PC hotspot “{}”. Join it on the iPhone (📋 → Phone shows the password).",
+                info.ssid
+            ),
+            None,
+        );
+    } else if !info.error.is_empty() {
+        // try again much later only
+        *me.hotspot_last_try.lock() = Some(Instant::now() + Duration::from_secs(480));
+        toast(
+            app,
+            format!("📶 Could not start the PC hotspot: {}", info.error),
+            None,
+        );
+    }
+}
+
+/// Switch the hotspot on/off from the 📋 → Phone panel.
+pub fn hotspot_action(app: &AppHandle, action: &str) -> crate::hotspot::HotspotInfo {
+    let me = ls(app);
+    match action {
+        "stop" => *me.hotspot_manual_off.lock() = true,
+        "start" => *me.hotspot_manual_off.lock() = false,
+        _ => {}
+    }
+    *me.hotspot_busy.lock() = true;
+    let info = crate::hotspot::run(action);
+    *me.hotspot_busy.lock() = false;
+    refresh_interfaces(app);
+    // a fresh hotspot takes a moment to get its address
+    if action == "start" {
+        let app2 = app.clone();
+        std::thread::spawn(move || {
+            for _ in 0..10 {
+                std::thread::sleep(Duration::from_secs(2));
+                if refresh_interfaces(&app2) {
+                    announce(&app2, true);
+                }
+            }
+        });
+    }
+    info
 }
 
 fn announce(app: &AppHandle, announce: bool) {
     let msg = ls(app).info(Some(announce)).to_string();
     let target = SocketAddr::from((MULTICAST, PORT));
-    let ifaces = ipv4_interfaces();
-    if ifaces.is_empty() {
-        if let Ok(s) = UdpSocket::bind("0.0.0.0:0") {
-            let _ = s.send_to(msg.as_bytes(), target);
-        }
-        return;
-    }
-    for ip in ifaces {
-        if let Ok(s) = UdpSocket::bind(SocketAddr::from((ip, 0))) {
-            let _ = s.set_multicast_ttl_v4(1);
-            let _ = s.send_to(msg.as_bytes(), target);
+    // only on the allowed adapters (Wi-Fi / hotspot), never "any"
+    for ip in ipv4_interfaces(app) {
+        use socket2::{Domain, Protocol, Socket, Type};
+        let Ok(sock) = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP)) else {
+            continue;
+        };
+        // send on exactly this adapter (Wi-Fi / hotspot), not wherever Windows routes it
+        let _ = sock.set_multicast_if_v4(&ip);
+        let _ = sock.set_multicast_ttl_v4(1);
+        if sock.bind(&SocketAddr::from((ip, 0)).into()).is_ok() {
+            let _ = sock.send_to(msg.as_bytes(), &target.into());
         }
     }
 }
@@ -264,14 +398,17 @@ fn udp_loop(app: AppHandle) {
         eprintln!("LocalSend UDP bind: {e}");
         return;
     }
-    let ifaces = ipv4_interfaces();
-    if ifaces.is_empty() {
-        let _ = sock.join_multicast_v4(&MULTICAST, &Ipv4Addr::UNSPECIFIED);
+    let me = ls(&app);
+    {
+        let mut joined = me.joined.lock();
+        for ip in ipv4_interfaces(&app) {
+            if sock.join_multicast_v4(&MULTICAST, &ip).is_ok() {
+                joined.insert(ip);
+            }
+        }
     }
-    for ip in &ifaces {
-        let _ = sock.join_multicast_v4(&MULTICAST, ip);
-    }
-    let udp: UdpSocket = sock.into();
+    let udp: Arc<UdpSocket> = Arc::new(sock.into());
+    *me.udp.lock() = Some(udp.clone());
     let mut buf = vec![0u8; 8192];
     loop {
         let Ok((n, from)) = udp.recv_from(&mut buf) else {
@@ -283,6 +420,9 @@ fn udp_loop(app: AppHandle) {
         };
         if v["fingerprint"].as_str() == Some(ls(&app).fingerprint.as_str()) {
             continue;
+        }
+        if !ls(&app).ip_allowed(from.ip()) {
+            continue; // e.g. the wired LAN in "Wi-Fi only" mode
         }
         remember_device(&app, &v, from.ip());
         if v["announce"].as_bool().unwrap_or(false) {
@@ -349,6 +489,9 @@ fn handle_http(app: &AppHandle, mut req: tiny_http::Request) {
         .map(|a| a.ip())
         .unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
     let me = ls(app);
+    if !me.ip_allowed(ip) {
+        return reply_empty(req, 403); // not from the Wi-Fi / hotspot network
+    }
     let method = req.method().clone();
     match (&method, path.as_str()) {
         (tiny_http::Method::Post, "/api/localsend/v2/register")
@@ -385,10 +528,26 @@ fn received_text(app: &AppHandle, from: &str, text: &str) {
         let _ = crate::clips::set_system_clipboard(text);
         app.state::<AppState>().clips.is_new_clipboard_text(text);
     }
+    let bookmarklet = text
+        .trim_start()
+        .to_ascii_lowercase()
+        .starts_with("javascript:");
+    let mut pasted = false;
+    if !bookmarklet && app.state::<AppState>().settings.read().localsend_auto_paste {
+        if let Some(wv) = crate::browser::active_webview(app) {
+            if let Ok(js) = serde_json::to_string(text) {
+                pasted = wv
+                    .eval(format!(
+                        "window.__ferroInsert && window.__ferroInsert({js})"
+                    ))
+                    .is_ok();
+            }
+        }
+    }
     let _ = app.emit_to(
         crate::browser::UI_LABEL,
         "localsend-text",
-        json!({ "from": from, "text": text, "copied": auto_copy }),
+        json!({ "from": from, "text": text, "copied": auto_copy, "pasted": pasted, "bookmarklet": bookmarklet }),
     );
 }
 
@@ -463,6 +622,7 @@ fn prepare_upload(app: &AppHandle, mut req: tiny_http::Request, ip: IpAddr) {
                 ip,
                 files: uploads,
                 created: Instant::now(),
+                saved: Vec::new(),
             },
         );
     }
@@ -505,8 +665,11 @@ fn upload(app: &AppHandle, mut req: tiny_http::Request, url: &str, ip: IpAddr) {
     let found = {
         let mut sessions = me.sessions.lock();
         match sessions.get_mut(&sid) {
-            Some(s) if s.ip == ip => match s.files.remove(&fid) {
-                Some(f) if f.token == token => Some((s.from.clone(), f)),
+            Some(s) if s.ip == ip => match s.files.get(&fid) {
+                Some(f) if f.token == token => {
+                    let f = s.files.remove(&fid);
+                    f.map(|f| (s.from.clone(), f))
+                }
                 _ => None,
             },
             _ => None,
@@ -522,7 +685,9 @@ fn upload(app: &AppHandle, mut req: tiny_http::Request, url: &str, ip: IpAddr) {
             .take(MAX_TEXT_UPLOAD)
             .read_to_string(&mut body);
         received_text(app, &from, &body);
-        return reply_empty(req, 200);
+        reply_empty(req, 200);
+        file_done(app, &sid, None);
+        return;
     }
     let dir = app.state::<AppState>().dirs.downloads.join("LocalSend");
     let _ = std::fs::create_dir_all(&dir);
@@ -531,12 +696,12 @@ fn upload(app: &AppHandle, mut req: tiny_http::Request, url: &str, ip: IpAddr) {
         .and_then(|mut f| std::io::copy(&mut req.as_reader(), &mut f).map(|_| ()));
     match result {
         Ok(()) => {
-            toast(
-                app,
-                format!("📱 Received {} from {from}", file.file_name),
-                Some(path.to_string_lossy().to_string()),
-            );
             reply_empty(req, 200);
+            file_done(
+                app,
+                &sid,
+                Some((path.to_string_lossy().to_string(), file.file_name.clone())),
+            );
         }
         Err(e) => {
             toast(
@@ -547,6 +712,47 @@ fn upload(app: &AppHandle, mut req: tiny_http::Request, url: &str, ip: IpAddr) {
             reply_empty(req, 500);
         }
     }
+}
+
+/// One file of a transfer is done; when all are, tell the UI (Attach to page / Open).
+fn file_done(app: &AppHandle, sid: &str, saved: Option<(String, String)>) {
+    let me = ls(app);
+    let finished = {
+        let mut sessions = me.sessions.lock();
+        let Some(s) = sessions.get_mut(sid) else {
+            return;
+        };
+        if let Some(f) = saved {
+            s.saved.push(f);
+        }
+        if s.files.is_empty() {
+            sessions.remove(sid).map(|s| (s.from, s.saved))
+        } else {
+            None
+        }
+    };
+    let Some((from, saved)) = finished else {
+        return;
+    };
+    if saved.is_empty() {
+        return;
+    }
+    let files: Vec<Value> = saved
+        .iter()
+        .map(|(path, name)| {
+            let ext = crate::util::ext_of(name);
+            json!({
+                "path": path,
+                "name": name,
+                "image": matches!(ext.as_str(), "jpg" | "jpeg" | "png" | "heic" | "heif" | "gif" | "webp" | "bmp"),
+            })
+        })
+        .collect();
+    let _ = app.emit_to(
+        crate::browser::UI_LABEL,
+        "localsend-files",
+        json!({ "from": from, "files": files }),
+    );
 }
 
 // ------------------------------------------------------------------ sending
@@ -560,6 +766,17 @@ pub async fn send_text(app: &AppHandle, fingerprint: &str, text: &str) -> Result
         .get(fingerprint)
         .cloned()
         .ok_or("That device is no longer visible. Open LocalSend on the phone.")?;
+    if !dev
+        .ip
+        .parse::<IpAddr>()
+        .map(|ip| me.ip_allowed(ip))
+        .unwrap_or(false)
+    {
+        return Err(format!(
+            "{} is not on the Wi-Fi / hotspot network (Settings → LocalSend network).",
+            dev.alias
+        ));
+    }
     let base = format!("{}://{}:{}", dev.protocol, dev.ip, dev.port);
     let file_id = short_id();
     let mut files = serde_json::Map::new();
