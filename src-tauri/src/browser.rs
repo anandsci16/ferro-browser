@@ -32,6 +32,13 @@ pub struct Tab {
     pub title: String,
     pub favicon: Option<String>,
     pub loading: bool,
+    /// Set while the tab shows a saved copy: the live page's address.
+    pub snapshot_of: Option<String>,
+    /// When that saved copy was made (unix seconds).
+    pub snapshot_saved: Option<i64>,
+    /// Last reported scroll position (to open the live page at the same place).
+    #[serde(skip)]
+    pub scroll_y: f64,
 }
 
 pub struct WarmEntry {
@@ -42,6 +49,8 @@ pub struct WarmEntry {
     pub favicon: Option<String>,
     /// when the hidden copy last finished loading (None = still loading)
     pub loaded_at: Option<std::time::Instant>,
+    /// Loading the live page for a tab that shows a saved copy: swap into this tab label.
+    pub swap_into: Option<String>,
 }
 
 #[derive(Default)]
@@ -176,13 +185,11 @@ pub fn emit_tabs(app: &AppHandle) {
         urls: payload
             .tabs
             .iter()
-            .filter(|t| !t.url.contains("rbdoc"))
-            .map(|t| {
-                if is_app_url(&t.url) {
-                    String::new()
-                } else {
-                    t.url.clone()
-                }
+            .filter(|t| t.snapshot_of.is_some() || !t.url.contains("rbdoc"))
+            .map(|t| match &t.snapshot_of {
+                Some(live) => live.clone(),
+                None if is_app_url(&t.url) => String::new(),
+                None => t.url.clone(),
             })
             .collect(),
         active: payload
@@ -306,6 +313,9 @@ pub fn create_tab(app: &AppHandle, url: Option<String>, activate: bool) -> Resul
                 },
                 favicon: None,
                 loading: true,
+                snapshot_of: None,
+                snapshot_saved: None,
+                scroll_y: 0.0,
             },
         );
         if activate || b.active.is_none() {
@@ -341,6 +351,7 @@ pub fn close_tab(app: &AppHandle, id: u32) -> Result<(), String> {
     if let Some(wv) = app.get_webview(&label) {
         let _ = wv.close();
     }
+    cancel_live_load(app, &label);
     if now_empty {
         create_tab(app, None, true)?;
     } else {
@@ -414,11 +425,276 @@ pub async fn open_url(app: &AppHandle, url: &str, new_tab: bool) -> Result<(), S
     if adopt_warm(app, url, new_tab) {
         return Ok(());
     }
+    if is_http(url) {
+        if let Some(meta) = crate::snapshot::find(app, url) {
+            let target = if new_tab { None } else { active_label(app) };
+            return open_with_snapshot(app, target, url, &meta);
+        }
+    }
     let active = active_label(app);
     match active {
         Some(label) if !new_tab => navigate_label(app, &label, url),
         _ => create_tab(app, Some(url.to_string()), true).map(|_| ()),
     }
+}
+
+// ------------------------------------------------------------------ saved copies (snapshots)
+
+fn label_of(app: &AppHandle, id: u32) -> Option<String> {
+    app.state::<AppState>()
+        .browser
+        .lock()
+        .tabs
+        .iter()
+        .find(|t| t.id == id)
+        .map(|t| t.label.clone())
+}
+
+fn rbdoc_path(u: &str) -> Option<String> {
+    let url = Url::parse(u).ok()?;
+    let ours = url.scheme() == "rbdoc" || url.host_str() == Some("rbdoc.localhost");
+    ours.then(|| url.path().to_string())
+}
+
+fn is_snapshot_url(u: &str) -> bool {
+    rbdoc_path(u).is_some_and(|p| p.starts_with("/snap/"))
+}
+
+/// Show the saved copy of `url` at once (in tab `label`, or a new tab) and load the live
+/// page in a hidden webview. When it has loaded it replaces the copy (see on_page_load).
+fn open_with_snapshot(
+    app: &AppHandle,
+    label: Option<String>,
+    url: &str,
+    meta: &crate::snapshot::SnapMeta,
+) -> Result<(), String> {
+    let snap = crate::viewer::doc_url(&format!("snap/{}", meta.id));
+    let label = match label {
+        Some(l) => {
+            navigate_label(app, &l, &snap)?;
+            l
+        }
+        None => {
+            let id = create_tab(app, Some(snap), true)?;
+            label_of(app, id).ok_or_else(|| "tab is gone".to_string())?
+        }
+    };
+    {
+        let st = app.state::<AppState>();
+        let mut b = st.browser.lock();
+        if let Some(t) = b.tab_by_label_mut(&label) {
+            t.snapshot_of = Some(url.to_string());
+            t.snapshot_saved = Some(meta.saved_at);
+            t.title = meta.title.clone();
+            t.scroll_y = 0.0;
+        }
+    }
+    emit_tabs(app);
+    start_live_load(app, &label, url)
+}
+
+fn start_live_load(app: &AppHandle, tab_label: &str, url: &str) -> Result<(), String> {
+    cancel_live_load(app, tab_label);
+    let parsed = Url::parse(url).map_err(|e| e.to_string())?;
+    let live_label = format!("tab-w{}", short_id());
+    let wv = create_webview(app, &live_label, WebviewUrl::External(parsed))?;
+    let _ = wv.hide();
+    app.state::<AppState>().browser.lock().warm.push(WarmEntry {
+        key: warm_key(url),
+        url: url.to_string(),
+        label: live_label,
+        title: String::new(),
+        favicon: None,
+        loaded_at: None,
+        swap_into: Some(tab_label.to_string()),
+    });
+    Ok(())
+}
+
+/// Drop the background live load for a tab (tab closed, or you went elsewhere).
+fn cancel_live_load(app: &AppHandle, tab_label: &str) {
+    let gone: Vec<String> = {
+        let st = app.state::<AppState>();
+        let mut b = st.browser.lock();
+        let mut gone = Vec::new();
+        b.warm.retain(|w| {
+            let pending = w.swap_into.as_deref() == Some(tab_label);
+            if pending {
+                gone.push(w.label.clone());
+            }
+            !pending
+        });
+        gone
+    };
+    for l in gone {
+        if let Some(wv) = app.get_webview(&l) {
+            let _ = wv.close();
+        }
+    }
+}
+
+enum Swap {
+    Done {
+        new_label: String,
+        old_label: String,
+        url: String,
+        scroll: f64,
+        active: bool,
+    },
+    Drop(String),
+    Nothing,
+}
+
+/// The live page finished loading in the background: put it in place of the saved copy,
+/// at the same scroll position.
+fn finish_live_swap(app: &AppHandle, live_label: &str) {
+    let result = {
+        let st = app.state::<AppState>();
+        let mut b = st.browser.lock();
+        let overlay = b.overlay;
+        let active_id = b.active;
+        match b.warm.iter().position(|w| w.label == live_label) {
+            None => Swap::Nothing,
+            Some(pos) => {
+                let target = b.warm[pos].swap_into.clone().unwrap_or_default();
+                let tab_ok = b
+                    .tabs
+                    .iter()
+                    .any(|t| t.label == target && t.snapshot_of.is_some());
+                let entry = b.warm.remove(pos);
+                if !tab_ok {
+                    Swap::Drop(entry.label)
+                } else {
+                    let mut out = Swap::Nothing;
+                    if let Some(tab) = b.tabs.iter_mut().find(|t| t.label == target) {
+                        tab.label = entry.label.clone();
+                        tab.url = entry.url.clone();
+                        if !entry.title.is_empty() {
+                            tab.title = entry.title.clone();
+                        }
+                        if entry.favicon.is_some() {
+                            tab.favicon = entry.favicon.clone();
+                        }
+                        tab.loading = entry.loaded_at.is_none();
+                        tab.snapshot_of = None;
+                        tab.snapshot_saved = None;
+                        out = Swap::Done {
+                            new_label: entry.label.clone(),
+                            old_label: target.clone(),
+                            url: entry.url.clone(),
+                            scroll: tab.scroll_y,
+                            active: active_id == Some(tab.id) && !overlay,
+                        };
+                    }
+                    out
+                }
+            }
+        }
+    };
+    match result {
+        Swap::Nothing => {}
+        Swap::Drop(label) => {
+            if let Some(wv) = app.get_webview(&label) {
+                let _ = wv.close();
+            }
+        }
+        Swap::Done {
+            new_label,
+            old_label,
+            url,
+            scroll,
+            active,
+        } => {
+            layout(app);
+            if let Some(old) = app.get_webview(&old_label) {
+                let _ = old.close();
+            }
+            emit_tabs(app);
+            if let Some(wv) = app.get_webview(&new_label) {
+                // the saved copy had a ~28 px banner on top
+                let y = (scroll - 28.0).max(0.0) as i64;
+                if y > 0 {
+                    let _ = wv.eval(format!("window.scrollTo(0,{y})"));
+                }
+                if active {
+                    let _ = wv.set_focus();
+                }
+            }
+            let app2 = app.clone();
+            std::thread::spawn(move || app2.state::<AppState>().history.record_visit(&url));
+            let _ = app.emit_to(
+                UI_LABEL,
+                "toast",
+                serde_json::json!({ "message": "✓ Live page loaded", "path": null }),
+            );
+        }
+    }
+}
+
+fn snapshot_status(app: &AppHandle, tab_label: &str, text: &str) {
+    if let (Some(wv), Ok(t)) = (app.get_webview(tab_label), serde_json::to_string(text)) {
+        let _ = wv.eval(format!(
+            "(function(t){{var e=document.getElementById('ferro-snap-status');if(e)e.textContent=t;}})({t})"
+        ));
+    }
+}
+
+/// "Open live page now" / F5 on a saved copy.
+pub fn load_live_now(app: &AppHandle, tab_label: &str) {
+    let (pending, live_url) = {
+        let st = app.state::<AppState>();
+        let b = st.browser.lock();
+        (
+            b.warm
+                .iter()
+                .find(|w| w.swap_into.as_deref() == Some(tab_label))
+                .map(|w| w.label.clone()),
+            b.tabs
+                .iter()
+                .find(|t| t.label == tab_label)
+                .and_then(|t| t.snapshot_of.clone()),
+        )
+    };
+    if let Some(live) = pending {
+        // it is already loading in the background: show it right away
+        finish_live_swap(app, &live);
+        return;
+    }
+    if let Some(u) = live_url {
+        {
+            let st = app.state::<AppState>();
+            st.live_bypass.lock().insert(tab_label.to_string());
+            if let Some(t) = st.browser.lock().tab_by_label_mut(tab_label) {
+                t.snapshot_of = None;
+                t.snapshot_saved = None;
+            }
+        }
+        let _ = navigate_label(app, tab_label, &u);
+    }
+}
+
+/// Navigation inside a tab to a page we have a saved copy of?
+fn snapshot_candidate(
+    app: &AppHandle,
+    label: &str,
+    url: &Url,
+) -> Option<crate::snapshot::SnapMeta> {
+    if !is_http(url.as_str()) {
+        return None;
+    }
+    let key = warm_key(url.as_str());
+    {
+        let st = app.state::<AppState>();
+        let b = st.browser.lock();
+        let tab = b.tabs.iter().find(|t| t.label == label)?;
+        if tab.url.is_empty() || warm_key(&tab.url) == key {
+            return None;
+        }
+        if tab.snapshot_of.as_deref().map(warm_key) == Some(key.clone()) {
+            return None;
+        }
+    }
+    crate::snapshot::find(app, url.as_str())
 }
 
 // ------------------------------------------------------------------ warm pages
@@ -429,7 +705,11 @@ fn adopt_warm(app: &AppHandle, url: &str, new_tab: bool) -> bool {
     let (adopted, replaced) = {
         let st = app.state::<AppState>();
         let mut b = st.browser.lock();
-        let Some(pos) = b.warm.iter().position(|w| w.key == key) else {
+        let Some(pos) = b
+            .warm
+            .iter()
+            .position(|w| w.key == key && w.swap_into.is_none())
+        else {
             return false;
         };
         let entry = b.warm.remove(pos);
@@ -461,6 +741,9 @@ fn adopt_warm(app: &AppHandle, url: &str, new_tab: bool) -> bool {
                 },
                 favicon: entry.favicon.clone(),
                 loading: entry.loaded_at.is_none(),
+                snapshot_of: None,
+                snapshot_saved: None,
+                scroll_y: 0.0,
             },
         );
         b.active = Some(id);
@@ -526,7 +809,9 @@ fn should_swap_warm(app: &AppHandle, label: &str, url: &Url) -> bool {
     if tab.url.is_empty() || warm_key(&tab.url) == key {
         return false; // first load of a new tab, or a reload of the same page
     }
-    b.warm.iter().any(|w| w.key == key && w.loaded_at.is_some())
+    b.warm
+        .iter()
+        .any(|w| w.key == key && w.loaded_at.is_some() && w.swap_into.is_none())
 }
 
 /// Put the pre-loaded webview for `url` into the tab that was showing `label`.
@@ -535,7 +820,11 @@ fn swap_warm_into(app: &AppHandle, label: &str, url: &str) {
     let swapped = {
         let st = app.state::<AppState>();
         let mut b = st.browser.lock();
-        let Some(pos) = b.warm.iter().position(|w| w.key == key) else {
+        let Some(pos) = b
+            .warm
+            .iter()
+            .position(|w| w.key == key && w.swap_into.is_none())
+        else {
             return;
         };
         if !b.tabs.iter().any(|t| t.label == label) {
@@ -552,12 +841,15 @@ fn swap_warm_into(app: &AppHandle, label: &str, url: &str) {
             };
             tab.favicon = entry.favicon.clone();
             tab.loading = false;
+            tab.snapshot_of = None;
+            tab.snapshot_saved = None;
         }
         entry
     };
     if let Some(old) = app.get_webview(label) {
         let _ = old.close();
     }
+    cancel_live_load(app, label);
     layout(app);
     emit_tabs(app);
     focus_label(app, &swapped.label);
@@ -612,6 +904,8 @@ fn warm_targets(app: &AppHandle) -> Vec<String> {
         .top_sites(60)
         .into_iter()
         .filter(|h| h.visits >= 2 && is_intranet_host(&h.host, &trusted))
+        // huge pages (e.g. a 200k-element report = ~650 MB RAM) get a saved copy instead
+        .filter(|h| h.nodes <= 60_000)
         .filter(|h| {
             let lower = h.url.to_ascii_lowercase();
             !skip.iter().any(|p| lower.contains(p.as_str())) && !lower.contains("login")
@@ -638,7 +932,7 @@ pub async fn ensure_warm(app: &AppHandle) {
         let mut b = st.browser.lock();
         let mut stale = Vec::new();
         b.warm.retain(|w| {
-            let keep = wanted_keys.contains(&w.key);
+            let keep = w.swap_into.is_some() || wanted_keys.contains(&w.key);
             if !keep {
                 stale.push(w.label.clone());
             }
@@ -672,6 +966,7 @@ pub async fn ensure_warm(app: &AppHandle) {
                     title: String::new(),
                     favicon: None,
                     loaded_at: None,
+                    swap_into: None,
                 });
             }
             Err(e) => eprintln!("warm page {url} failed: {e}"),
@@ -716,9 +1011,28 @@ pub fn start_warm_loop(app: AppHandle) {
 // ------------------------------------------------------------------ hooks
 
 fn allow_navigation(app: &AppHandle, label: &str, url: &Url) -> bool {
+    // "Open live page now" in the saved-copy banner
+    if rbdoc_path(url.as_str()).is_some_and(|p| p.starts_with("/live/")) {
+        let (app, label) = (app.clone(), label.to_string());
+        tauri::async_runtime::spawn(async move { load_live_now(&app, &label) });
+        return false;
+    }
+    // you asked for the live page (F5 / "open live page now"): no shortcuts
+    if app.state::<AppState>().live_bypass.lock().remove(label) {
+        return true;
+    }
     if should_swap_warm(app, label, url) {
         let (app, label, url) = (app.clone(), label.to_string(), url.to_string());
         tauri::async_runtime::spawn(async move { swap_warm_into(&app, &label, &url) });
+        return false;
+    }
+    if let Some(meta) = snapshot_candidate(app, label, url) {
+        let (app, label, url) = (app.clone(), label.to_string(), url.to_string());
+        tauri::async_runtime::spawn(async move {
+            if let Err(e) = open_with_snapshot(&app, Some(label), &url, &meta) {
+                eprintln!("saved copy failed: {e}");
+            }
+        });
         return false;
     }
     if url.scheme() == "file" {
@@ -739,36 +1053,75 @@ fn allow_navigation(app: &AppHandle, label: &str, url: &Url) -> bool {
 
 fn on_page_load(app: &AppHandle, wv: Webview, payload: PageLoadPayload<'_>) {
     let url = payload.url().clone();
+    let url_s = url.to_string();
     let finished = matches!(payload.event(), PageLoadEvent::Finished);
     let label = wv.label().to_string();
+    let mut left_snapshot = false;
+    // (tab label the live page should replace, did it end on the page we asked for?)
+    let mut live_done: Option<(String, bool)> = None;
     let is_tab = {
         let st = app.state::<AppState>();
         let mut b = st.browser.lock();
         match b.tab_by_label_mut(&label) {
             Some(t) => {
-                t.url = url.to_string();
+                t.url = url_s.clone();
                 t.loading = !finished;
+                if t.snapshot_of.is_some() && !is_snapshot_url(&url_s) {
+                    // you clicked away from the saved copy
+                    t.snapshot_of = None;
+                    t.snapshot_saved = None;
+                    left_snapshot = true;
+                }
                 true
             }
             None => {
                 if let Some(w) = b.warm.iter_mut().find(|w| w.label == label) {
-                    w.loaded_at = if finished {
-                        Some(std::time::Instant::now())
-                    } else {
-                        w.loaded_at
-                    };
+                    if finished {
+                        w.loaded_at = Some(std::time::Instant::now());
+                        if let Some(target) = &w.swap_into {
+                            // same page, or the same report path with other parameters
+                            // (e.g. the server added ?vslid=...): good enough to swap in
+                            let same = warm_key(&url_s) == w.key
+                                || Url::parse(&w.url).is_ok_and(|want| {
+                                    crate::util::same_origin(&want, &url)
+                                        && want.path() == url.path()
+                                });
+                            live_done = Some((target.clone(), same));
+                        }
+                    }
                 }
                 false
             }
         }
     };
+    if left_snapshot {
+        let (app2, l) = (app.clone(), label.clone());
+        tauri::async_runtime::spawn(async move { cancel_live_load(&app2, &l) });
+    }
+    if let Some((target, same_page)) = live_done {
+        if same_page {
+            let (app2, l) = (app.clone(), label.clone());
+            tauri::async_runtime::spawn(async move { finish_live_swap(&app2, &l) });
+        } else if !matches!(url.scheme(), "http" | "https") {
+            snapshot_status(
+                app,
+                &target,
+                "The server could not be reached, so you are seeing the saved copy.",
+            );
+        } else {
+            snapshot_status(
+                app,
+                &target,
+                "The live page is asking you to sign in. Click “Open live page now”.",
+            );
+        }
+    }
     if is_tab {
         emit_tabs(app);
     }
     if finished {
-        let u = url.to_string();
-        if is_tab && is_http(&u) {
-            let app2 = app.clone();
+        if is_tab && is_http(&url_s) {
+            let (app2, u) = (app.clone(), url_s.clone());
             std::thread::spawn(move || app2.state::<AppState>().history.record_visit(&u));
         }
         crate::autologin::on_page_finished(app, &wv, &url);

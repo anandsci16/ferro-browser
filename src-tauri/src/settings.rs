@@ -32,6 +32,11 @@ pub struct Settings {
     pub prerender_trusted: bool,
     pub disk_cache_mb: u32,
     pub gpu_flags: bool,
+    /// Keep an optimised saved copy of slow intranet pages and show it instantly on reopen.
+    pub snapshots_enabled: bool,
+    /// A page counts as "slow" (gets a saved copy) when it takes at least this long.
+    pub snapshot_min_load_ms: u32,
+    pub snapshot_max_mb: u32,
 
     // Indexing
     pub indexing_enabled: bool,
@@ -76,6 +81,9 @@ impl Default for Settings {
             prerender_trusted: true,
             disk_cache_mb: 1024,
             gpu_flags: true,
+            snapshots_enabled: true,
+            snapshot_min_load_ms: 1500,
+            snapshot_max_mb: 1024,
             indexing_enabled: true,
             auto_crawl: false,
             crawl_cross_origin: false,

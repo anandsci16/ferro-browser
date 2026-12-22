@@ -45,6 +45,8 @@ pub fn build_content_script(s: &Settings) -> String {
         "skip": s.crawl_skip_patterns,
         "offerSaveLogins": s.offer_save_logins,
         "neverSave": s.never_save_hosts,
+        "snapshots": s.snapshots_enabled,
+        "snapMinMs": s.snapshot_min_load_ms,
     });
     CONTENT_JS.replace("__FERRO_CONFIG__", &cfg.to_string())
 }
@@ -373,6 +375,12 @@ pub struct TabMeta {
     /// How long the page took to load (sent once per page load).
     #[serde(default)]
     pub load_ms: Option<f64>,
+    /// Number of elements on the page (sent with load_ms).
+    #[serde(default)]
+    pub nodes: Option<f64>,
+    /// Current scroll position (kept so the live page can open at the same place).
+    #[serde(default)]
+    pub scroll_y: Option<f64>,
 }
 
 #[tauri::command]
@@ -385,24 +393,31 @@ pub async fn tab_meta(app: AppHandle, webview: Webview, meta: TabMeta) -> Result
             && f.len() < 64 * 1024
     });
     let st = app.state::<AppState>();
-    let is_tab = {
+    let (is_tab, changed) = {
         let mut b = st.browser.lock();
         if let Some(t) = b.tab_by_label_mut(&label) {
+            let new_title = if title.is_empty() {
+                t.title.clone()
+            } else {
+                title.clone()
+            };
+            let changed = t.url != url || t.title != new_title || t.favicon != favicon;
             t.url = url.clone();
-            if !title.is_empty() {
-                t.title = title.clone();
-            }
+            t.title = new_title;
             t.favicon = favicon;
-            true
+            if let Some(y) = meta.scroll_y.filter(|y| y.is_finite() && *y >= 0.0) {
+                t.scroll_y = y;
+            }
+            (true, changed)
         } else {
             if let Some(w) = b.warm.iter_mut().find(|w| w.label == label) {
                 w.title = title.clone();
                 w.favicon = favicon;
             }
-            false
+            (false, false)
         }
     };
-    if is_tab {
+    if is_tab && changed {
         crate::browser::emit_tabs(&app);
         if !is_app_url(&url) {
             st.history.set_title(&url, &title);
@@ -413,10 +428,53 @@ pub async fn tab_meta(app: AppHandle, webview: Webview, meta: TabMeta) -> Result
         .filter(|m| m.is_finite() && *m > 0.0 && *m < 600_000.0)
     {
         if !is_app_url(&url) {
-            st.history.set_load_ms(&url, ms as i64);
+            let nodes = meta.nodes.unwrap_or(0.0).clamp(0.0, 1e9) as i64;
+            st.history.set_page_stats(&url, ms as i64, nodes);
         }
     }
     Ok(())
+}
+
+// ------------------------------------------------------------------ saved copies of slow pages
+
+/// Should this page send its HTML for a saved copy? Only slow intranet pages, at most
+/// once every 2 minutes. (The page asks first so it doesn't serialise 15 MB for nothing.)
+#[tauri::command]
+pub async fn snapshot_check(app: AppHandle, webview: Webview) -> Result<bool, String> {
+    let url = page_url(&webview)?;
+    let trusted = app
+        .state::<AppState>()
+        .settings
+        .read()
+        .trusted_hosts
+        .clone();
+    let ok = matches!(url.scheme(), "http" | "https")
+        && !is_app_url(url.as_str())
+        && url
+            .host_str()
+            .map(|h| crate::util::is_intranet_host(h, &trusted))
+            .unwrap_or(false)
+        && crate::snapshot::wanted(&app, url.as_str());
+    Ok(ok)
+}
+
+#[tauri::command]
+pub async fn save_snapshot(
+    app: AppHandle,
+    webview: Webview,
+    title: String,
+    html: String,
+) -> Result<(), String> {
+    let url = page_url(&webview)?;
+    if html.len() > 80 * 1024 * 1024 || !crate::snapshot::wanted(&app, url.as_str()) {
+        return Ok(());
+    }
+    let app2 = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::snapshot::save(&app2, url.as_str(), &title, &html)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 // ------------------------------------------------------------------ shortcuts from inside pages

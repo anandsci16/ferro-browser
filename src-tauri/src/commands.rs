@@ -102,6 +102,18 @@ pub async fn nav_action(app: AppHandle, action: String) -> Result<(), String> {
         };
         return browser::open_url(&app, &target, false).await;
     }
+    // F5 on a saved copy = show the live page
+    let saved_copy = app
+        .state::<AppState>()
+        .browser
+        .lock()
+        .active_tab()
+        .filter(|t| t.snapshot_of.is_some())
+        .map(|t| t.label.clone());
+    if let (Some(label), "reload" | "hard-reload") = (&saved_copy, action.as_str()) {
+        browser::load_live_now(&app, label);
+        return Ok(());
+    }
     let Some(wv) = browser::active_webview(&app) else {
         return Ok(());
     };
@@ -304,6 +316,14 @@ pub async fn clear_index(app: AppHandle) -> Result<(), String> {
 }
 
 #[tauri::command]
+pub async fn clear_snapshots(app: AppHandle) -> Result<(), String> {
+    let app2 = app.clone();
+    tauri::async_runtime::spawn_blocking(move || crate::snapshot::clear_all(&app2))
+        .await
+        .map_err(err)
+}
+
+#[tauri::command]
 pub async fn clear_history(app: AppHandle) -> Result<(), String> {
     app.state::<AppState>().history.clear_history();
     Ok(())
@@ -393,6 +413,10 @@ pub async fn add_current_favorite(app: AppHandle) -> Result<Favorite, String> {
         .active_tab()
         .cloned()
         .ok_or("no tab")?;
+    let mut tab = tab;
+    if let Some(live) = tab.snapshot_of.clone() {
+        tab.url = live; // a saved copy: favourite the live page
+    }
     if !is_http(&tab.url) {
         return Err(
             "Only web pages can be added from here; use Favourites → Add for folders and programs."

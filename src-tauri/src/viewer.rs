@@ -239,6 +239,29 @@ pub fn handle_protocol(app: &AppHandle, req: &Request<Vec<u8>>) -> Response<Vec<
     let Some(st) = app.try_state::<AppState>() else {
         return respond(503, "text/plain", b"starting".to_vec());
     };
+    // saved copies of slow pages: scripts and inline handlers are blocked
+    if action == "snap" {
+        return match crate::snapshot::serve(app, id) {
+            Some(body) => Response::builder()
+                .status(200)
+                .header(CONTENT_TYPE, "text/html; charset=utf-8")
+                .header("Cache-Control", "no-store")
+                .header(
+                    "Content-Security-Policy",
+                    "script-src 'none'; object-src 'none'; frame-src 'none'",
+                )
+                .body(body)
+                .unwrap_or_else(|_| Response::new(Vec::new())),
+            None => respond(
+                404,
+                "text/html; charset=utf-8",
+                b"<h3 style='font-family:sans-serif'>This saved copy is gone. Press F5 for the live page.</h3>".to_vec(),
+            ),
+        };
+    }
+    if action == "live" {
+        return respond(204, "text/plain", Vec::new()); // handled in browser.rs on_navigation
+    }
     let entry = st.docs.lock().get(id).cloned();
     let Some(entry) = entry else {
         return respond(

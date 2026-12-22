@@ -117,20 +117,28 @@ function renderTabs() {
   updateToolbar();
 }
 
+const liveUrl = (t) => (t && (t.snapshotOf || t.url)) || '';
+
+function savedAge(ts) {
+  const mins = Math.max(0, Math.round((Date.now() / 1000 - ts) / 60));
+  return mins < 1 ? 'just now' : mins < 120 ? `${mins} min ago` : `${Math.round(mins / 60)} h ago`;
+}
+
 function updateToolbar() {
   const t = activeTab();
-  if (!S.editing) $('#address').value = t ? shownUrl(t.url) : '';
+  if (!S.editing) $('#address').value = t ? (t.snapshotOf || shownUrl(t.url)) : '';
   const loading = !!(t && t.loading);
   const rb = $('#btn-reload');
   rb.replaceChildren(icon(loading ? 'stop' : 'reload'));
   rb.title = loading ? 'Stop' : 'Reload (F5)';
-  const u = t ? t.url : '';
+  const u = liveUrl(t);
   $('#secure').replaceChildren(
-    u.startsWith('https://') ? icon('lock')
+    t && t.snapshotOf ? h('span', { class: 'saved', title: 'Saved copy, shown instantly. The live page replaces it when it has loaded. F5 = live page now.', text: `⚡ saved ${savedAge(t.snapshotSaved)}` })
+      : u.startsWith('https://') ? icon('lock')
       : isDoc(u) ? icon('file')
         : u.startsWith('http://') && !isInternal(u) ? h('span', { class: 'plain', text: 'http' })
           : icon('search'));
-  $('#btn-star').classList.toggle('on', !!(t && S.favorites.some((f) => f.target === t.url)));
+  $('#btn-star').classList.toggle('on', !!(t && S.favorites.some((f) => f.target === liveUrl(t))));
 }
 
 function renderFavs() {
@@ -534,6 +542,10 @@ async function renderIndexTab(body) {
         onclick: async () => { if (confirm('Delete the whole search index? Pages are re-indexed as you browse.')) { await invoke('clear_index').catch(fail); renderSettings(); } },
       }),
       h('button', {
+        class: 'btn danger', text: 'Clear saved copies',
+        onclick: async () => { if (confirm('Delete the saved copies of slow pages? They are made again as you browse.')) { await invoke('clear_snapshots').catch(fail); toast('Saved copies deleted'); } },
+      }),
+      h('button', {
         class: 'btn danger', text: 'Clear history',
         onclick: async () => { if (confirm('Delete browsing history (used for suggestions and pre-loading)?')) { await invoke('clear_history').catch(fail); toast('History cleared'); } },
       })));
@@ -549,10 +561,13 @@ const SETTINGS_FORM = [
   ['Intranet & speed', [
     ['trustedHosts', 'list', 'Trusted intranet hosts', 'One per line, * wildcard (e.g. *.corp.local, intranet, 10.20.*). Pages here may open folders without asking, are pre-rendered on hover and can be pre-loaded.'],
     ['integratedAuthHosts', 'list', 'Windows single sign-on hosts', 'NTLM / Kerberos auto-login, e.g. *.corp.local. Restart needed.'],
-    ['warmTabCount', 'number', 'Pages kept pre-loaded', 'Favourites marked ⚡ first, then your most-used intranet pages. ~50–150 MB RAM each.'],
+    ['warmTabCount', 'number', 'Pages kept pre-loaded in memory', 'Favourites marked ⚡ first, then your most-used intranet pages. Normal pages ~50–150 MB RAM each; a big ISM report ~650 MB, so very big pages use saved copies instead unless you mark them ⚡.'],
     ['warmRefreshMinutes', 'number', 'Refresh pre-loaded pages every (minutes)'],
     ['prefetchLinks', 'bool', 'Prefetch links when you hover them'],
     ['prerenderTrusted', 'bool', 'Fully pre-render intranet links on hover'],
+    ['snapshotsEnabled', 'bool', 'Instant saved copies of slow intranet pages', 'Reopening a slow page shows the last copy at once; the live page replaces it when ready.'],
+    ['snapshotMinLoadMs', 'number', 'A page is “slow” from (ms)'],
+    ['snapshotMaxMb', 'number', 'Disk space for saved copies (MB)'],
     ['diskCacheMb', 'number', 'Disk cache (MB)', 'Restart needed.'],
     ['gpuFlags', 'bool', 'Extra GPU rasterisation (restart needed)'],
   ]],
@@ -742,7 +757,7 @@ async function init() {
   $('#btn-home').addEventListener('click', () => { closeOverlay(); invoke('nav_action', { action: 'home' }).catch(fail); });
   $('#btn-star').addEventListener('click', () => {
     const t = activeTab();
-    if (t && S.favorites.some((f) => f.target === t.url)) openSettings('favorites'); else addFavorite();
+    if (t && S.favorites.some((f) => f.target === liveUrl(t))) openSettings('favorites'); else addFavorite();
   });
   $('#btn-search').addEventListener('click', () => (S.overlay === 'search' ? closeOverlay(true) : openSearch()));
   $('#btn-menu').addEventListener('click', () => (S.overlay === 'settings' ? closeOverlay(true) : openSettings()));

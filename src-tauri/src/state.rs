@@ -9,7 +9,7 @@ use crate::launcher::PendingLaunch;
 use crate::settings::{load_json, Favorite, SavedLogin, Settings};
 use crate::viewer::DocEntry;
 use parking_lot::{Mutex, RwLock};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Manager};
@@ -42,6 +42,10 @@ pub struct AppState {
     pub crawl_hosts: Mutex<HashMap<String, Instant>>,
     /// what the View / Save / Open attachment buttons asked for
     pub download_intents: Mutex<Vec<crate::content::DownloadIntent>>,
+    /// saved copies of slow pages, by page key
+    pub snapshots: Mutex<HashMap<String, crate::snapshot::SnapMeta>>,
+    /// tabs whose next navigation must go to the live page (not the saved copy)
+    pub live_bypass: Mutex<HashSet<String>>,
     pub autosubmits: Mutex<HashMap<String, Vec<Instant>>>,
     pub content_tab_opens: Mutex<Vec<Instant>>,
     pub last_session: Mutex<String>,
@@ -74,6 +78,7 @@ pub fn init(app: &AppHandle) -> Result<(), String> {
         .map_err(|e| e.to_string())?;
 
     let session_args = crate::browser::browser_args(&settings);
+    let snapshots = crate::snapshot::load_index(&data);
 
     app.manage(AppState {
         dirs: Dirs {
@@ -97,6 +102,8 @@ pub fn init(app: &AppHandle) -> Result<(), String> {
         crawl_inflight: Mutex::new(HashMap::new()),
         crawl_hosts: Mutex::new(HashMap::new()),
         download_intents: Mutex::new(Vec::new()),
+        snapshots: Mutex::new(snapshots),
+        live_bypass: Mutex::new(HashSet::new()),
         autosubmits: Mutex::new(HashMap::new()),
         content_tab_opens: Mutex::new(Vec::new()),
         last_session: Mutex::new(String::new()),

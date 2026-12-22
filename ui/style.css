@@ -84,6 +84,7 @@ input, textarea, select { font: inherit; color: var(--text); user-select: text; 
 }
 #omnibox:focus-within { background: var(--input); border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
 #secure { color: var(--muted); display: flex; }
+#secure .saved { font-size: 11px; white-space: nowrap; color: #8a5a00; background: #fff3cc; border: 1px solid #ecd08a; border-radius: 9px; padding: 0 7px; }
 #secure .plain { font-size: 11px; border: 1px solid var(--line); border-radius: 4px; padding: 0 4px; }
 #address { flex: 1; min-width: 0; border: 0; outline: 0; background: transparent; font-size: 14px; }
 

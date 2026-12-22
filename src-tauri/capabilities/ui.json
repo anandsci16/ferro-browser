@@ -37,6 +37,7 @@
     "allow-clear-history",
     "allow-tab-index-info",
     "allow-crawl-tab",
-    "allow-find-in-page"
+    "allow-find-in-page",
+    "allow-clear-snapshots"
   ]
 }

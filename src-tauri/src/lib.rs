@@ -20,6 +20,7 @@ mod indexer;
 mod launcher;
 mod settings;
 mod sheets;
+mod snapshot;
 mod state;
 mod util;
 mod viewer;
@@ -67,6 +68,7 @@ pub fn run() {
             commands::tab_index_info,
             commands::crawl_tab,
             commands::find_in_page,
+            commands::clear_snapshots,
             // called from web pages (see capabilities/content-remote.json)
             content::ingest_page,
             content::ingest_child,
@@ -75,6 +77,8 @@ pub fn run() {
             content::request_open_path,
             content::offer_save_login,
             content::download_intent,
+            content::snapshot_check,
+            content::save_snapshot,
         ])
         .setup(|app| {
             let handle = app.handle().clone();

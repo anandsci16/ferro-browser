@@ -130,12 +130,17 @@
     } catch (e) { return null; }
   }
   function reportMeta() {
-    var m = { title: document.title || '', favicon: favicon(), loadMs: null };
+    var m = { title: document.title || '', favicon: favicon(), loadMs: null, nodes: null,
+      scrollY: Math.round(window.scrollY || 0) };
     var s = JSON.stringify(m) + location.href;
     var lm = loadMsSent ? null : loadMs();
     if (s === lastMeta && lm === null) return;
     lastMeta = s;
-    if (lm !== null) { m.loadMs = lm; loadMsSent = true; }
+    if (lm !== null) {
+      m.loadMs = lm;
+      m.nodes = document.getElementsByTagName('*').length;
+      loadMsSent = true;
+    }
     invoke('tab_meta', { meta: m }).catch(function () {});
   }
   setInterval(reportMeta, 1500);
@@ -427,6 +432,27 @@
   document.addEventListener('visibilitychange', function () {
     if (document.visibilityState === 'visible') scheduleIndex(false);
   });
+
+  // ---------------------------------------------------------------- saved copy of slow pages
+  // A slow intranet page (e.g. a big report) is saved after it loads, so next time
+  // Ferro can show it instantly while the live page loads in the background.
+  function maybeSnapshot() {
+    if (!CFG.snapshots || !trusted) return;
+    var lm = loadMs();
+    if (!lm || lm < (CFG.snapMinMs || 1500)) return;
+    if (document.querySelector('input[type=password]')) return; // never save login pages
+    invoke('snapshot_check', {}).then(function (ok) {
+      if (!ok) return;
+      idle(function () {
+        var dt = '';
+        try { if (document.doctype) dt = new XMLSerializer().serializeToString(document.doctype); } catch (e) {}
+        var html = dt + document.documentElement.outerHTML;
+        if (html.length > 60000000) return;
+        invoke('save_snapshot', { title: document.title || '', html: html }).catch(function () {});
+      }, 5000);
+    }).catch(function () {});
+  }
+  window.addEventListener('load', function () { setTimeout(maybeSnapshot, 3000); });
 
   // ---------------------------------------------------------------- offer to save logins
   if (CFG.offerSaveLogins && !hostIn(CFG.neverSave, location.hostname)) {
