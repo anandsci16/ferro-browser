@@ -232,7 +232,11 @@ pub fn start(app: AppHandle) {
         .name("ferro-localsend-http".into())
         .spawn(move || {
             for req in server.incoming_requests() {
-                handle_http(&app_http, req);
+                // one thread per request, so a big photo upload doesn't block the others
+                let app = app_http.clone();
+                let _ = std::thread::Builder::new()
+                    .name("ferro-localsend-req".into())
+                    .spawn(move || handle_http(&app, req));
             }
         })
         .ok();
@@ -297,7 +301,8 @@ fn ipv4_interfaces(app: &AppHandle) -> Vec<Ipv4Addr> {
 /// Start the Windows hotspot when Wi-Fi is not connected (setting "auto hotspot").
 fn maybe_auto_hotspot(app: &AppHandle) {
     let (auto, wifi_only) = {
-        let s = app.state::<AppState>().settings.read();
+        let st = app.state::<AppState>();
+        let s = st.settings.read();
         (s.localsend_auto_hotspot, s.localsend_network != "all")
     };
     let me = ls(app);
