@@ -90,10 +90,12 @@ pub fn wanted(app: &AppHandle, url: &str) -> bool {
         return false;
     }
     let key = warm_key(url);
-    match st.snapshots.lock().get(&key) {
+    let map = st.snapshots.lock();
+    let wanted = match map.get(&key) {
         Some(m) => now_secs() - m.saved_at > 120,
         None => true,
-    }
+    };
+    wanted
 }
 
 // ------------------------------------------------------------------ HTML transform

@@ -664,7 +664,8 @@ pub fn load_live_now(app: &AppHandle, tab_label: &str) {
         {
             let st = app.state::<AppState>();
             st.live_bypass.lock().insert(tab_label.to_string());
-            if let Some(t) = st.browser.lock().tab_by_label_mut(tab_label) {
+            let mut b = st.browser.lock();
+            if let Some(t) = b.tab_by_label_mut(tab_label) {
                 t.snapshot_of = None;
                 t.snapshot_saved = None;
             }
