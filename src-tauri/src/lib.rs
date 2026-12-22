@@ -88,6 +88,7 @@ pub fn run() {
             commands::localsend_info,
             commands::localsend_send,
             commands::data_location,
+            commands::localsend_scan,
             commands::hotspot,
             commands::attach_to_page,
             commands::run_bookmarklet,

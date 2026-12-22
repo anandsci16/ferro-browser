@@ -51,6 +51,7 @@ const COMMANDS: &[&str] = &[
     "localsend_info",
     "localsend_send",
     "data_location",
+    "localsend_scan",
     "hotspot",
     "attach_to_page",
     "run_bookmarklet",

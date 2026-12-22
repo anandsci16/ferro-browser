@@ -784,6 +784,14 @@ pub fn localsend_info(state: State<'_, AppState>) -> LocalSendInfo {
     }
 }
 
+/// "Search for phones now": announce + search the Wi-Fi / hotspot network.
+#[tauri::command]
+pub async fn localsend_scan(app: AppHandle) -> Result<LocalSendInfo, String> {
+    crate::localsend::scan_network(&app).await;
+    let st = app.state::<AppState>();
+    Ok(localsend_info(st))
+}
+
 /// action: "status", "start" or "stop" (the Windows Mobile hotspot on this PC)
 #[tauri::command]
 pub async fn hotspot(

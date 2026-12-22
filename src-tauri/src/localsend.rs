@@ -24,6 +24,7 @@ use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager};
@@ -77,6 +78,7 @@ pub struct LocalSend {
     pub hotspot_manual_off: Mutex<bool>,
     hotspot_last_try: Mutex<Option<Instant>>,
     pub hotspot_busy: Mutex<bool>,
+    scanning: AtomicBool,
 }
 
 #[derive(Serialize, Deserialize, Default)]
@@ -114,6 +116,7 @@ impl LocalSend {
             hotspot_manual_off: Mutex::new(false),
             hotspot_last_try: Mutex::new(None),
             hotspot_busy: Mutex::new(false),
+            scanning: AtomicBool::new(false),
         }
     }
 
@@ -251,16 +254,22 @@ pub fn start(app: AppHandle) {
     std::thread::Builder::new()
         .name("ferro-localsend-announce".into())
         .spawn(move || {
+            // Always discoverable: a multicast "here I am" every 2 s, plus a direct search of
+            // the Wi-Fi / hotspot network every 20 s (finds phones even when multicast is
+            // blocked), and the hotspot is checked every 10 s.
             let mut n = 0u32;
             loop {
-                refresh_interfaces(&app_announce);
-                if n == 2 || (n > 2 && n % 6 == 0) {
+                let changed = refresh_interfaces(&app_announce);
+                if n >= 2 && n % 5 == 0 {
                     maybe_auto_hotspot(&app_announce);
                 }
                 announce(&app_announce, true);
-                n += 1;
-                // often right after start, then a steady signal every 10 s
-                std::thread::sleep(Duration::from_secs(if n < 12 { 3 } else { 10 }));
+                if changed || n == 1 || n % 10 == 0 {
+                    let app2 = app_announce.clone();
+                    tauri::async_runtime::spawn(async move { scan_network(&app2).await });
+                }
+                n = n.wrapping_add(1);
+                std::thread::sleep(Duration::from_secs(2));
             }
         })
         .ok();
@@ -314,7 +323,7 @@ fn maybe_auto_hotspot(app: &AppHandle) {
     }
     {
         let mut last = me.hotspot_last_try.lock();
-        if (*last).is_some_and(|t| t.elapsed() < Duration::from_secs(120)) {
+        if (*last).is_some_and(|t| t.elapsed() < Duration::from_secs(30)) {
             return;
         }
         *last = Some(Instant::now());
@@ -335,13 +344,74 @@ fn maybe_auto_hotspot(app: &AppHandle) {
         );
     } else if !info.error.is_empty() {
         // try again much later only
-        *me.hotspot_last_try.lock() = Some(Instant::now() + Duration::from_secs(480));
+        *me.hotspot_last_try.lock() = Some(Instant::now() + Duration::from_secs(270));
         toast(
             app,
             format!("📶 Could not start the PC hotspot: {}", info.error),
             None,
         );
     }
+}
+
+/// Knock on every address of the Wi-Fi / hotspot network (like LocalSend's own fallback):
+/// a phone with LocalSend open answers, and it adds Ferro to its list at the same time.
+pub async fn scan_network(app: &AppHandle) {
+    let me = ls(app);
+    if me.scanning.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let mut targets: Vec<Ipv4Addr> = Vec::new();
+    for i in me.interfaces() {
+        // the /24 around our own address (hotspot: 192.168.137.x)
+        let base = u32::from(i.ip) & 0xFFFF_FF00;
+        for host in 1..255u32 {
+            let ip = Ipv4Addr::from(base | host);
+            if ip != i.ip && i.contains(ip) && !targets.contains(&ip) {
+                targets.push(ip);
+            }
+        }
+    }
+    let body = me.info(None);
+    let sem = Arc::new(tokio::sync::Semaphore::new(64));
+    let mut tasks = Vec::new();
+    for ip in targets {
+        for proto in ["http", "https"] {
+            let me = me.clone();
+            let app = app.clone();
+            let body = body.clone();
+            let sem = sem.clone();
+            tasks.push(tauri::async_runtime::spawn(async move {
+                let Ok(_permit) = sem.acquire().await else {
+                    return;
+                };
+                let url = format!("{proto}://{ip}:{PORT}/api/localsend/v2/register");
+                let Ok(resp) = me
+                    .client
+                    .post(url)
+                    .timeout(Duration::from_millis(1500))
+                    .json(&body)
+                    .send()
+                    .await
+                else {
+                    return;
+                };
+                if !resp.status().is_success() {
+                    return;
+                }
+                if let Ok(mut v) = resp.json::<Value>().await {
+                    if v["port"].is_null() {
+                        v["port"] = json!(PORT);
+                    }
+                    v["protocol"] = json!(proto);
+                    remember_device(&app, &v, IpAddr::V4(ip));
+                }
+            }));
+        }
+    }
+    for t in tasks {
+        let _ = t.await;
+    }
+    me.scanning.store(false, Ordering::SeqCst);
 }
 
 /// Switch the hotspot on/off from the 📋 → Phone panel.

@@ -649,7 +649,8 @@ function renderPhone(body) {
         h('div', null, 'Network: ', h('b', { text: hs.ssid })),
         h('div', null, 'Password: ', h('b', { class: 'mono', text: hs.passphrase })),
         h('div', { class: 'muted', text: `${hs.clients || 0} device(s) connected` }),
-        h('p', { class: 'note', text: 'iPhone: point the Camera at the code (or Settings → Wi-Fi → this network), then open LocalSend. The iPhone keeps using mobile data for the internet.' }))) : null,
+        h('p', { class: 'note', text: 'iPhone: point the Camera at the code (or Settings → Wi-Fi → this network), then open LocalSend. The iPhone keeps using mobile data for the internet.' }),
+        h('p', { class: 'note', text: 'To keep it on all the time: Windows Settings → Network & internet → Mobile hotspot → Power saving: Off. (Ferro also restarts it within ~30 s if Windows switches it off.)' }))) : null,
     h('div', { class: 'toolbar-row' },
       S.hotspotBusy ? h('span', { class: 'muted', text: 'Asking Windows…' })
         : hsOn ? h('button', { class: 'btn', text: 'Stop PC hotspot', onclick: () => setHotspot('stop') })
@@ -664,7 +665,15 @@ function renderPhone(body) {
       h('p', { class: 'note', text: ls.running
         ? 'On the iPhone open LocalSend → Send → Text / Photos, then tap this PC. Text pops up here (copied + kept in Clipboard); photos and files get “Attach to page” and are saved in Downloads\\LocalSend. Not listed on the iPhone? Both must be on the same Wi-Fi or the PC hotspot; allow Ferro in the Windows Firewall prompt; on the iPhone allow LocalSend under Settings → Privacy → Local Network.'
         : 'Switch it on in ⚙ → Settings → Clipboard & phone, then restart Ferro.' })),
-    h('div', { class: 'section-title', text: devs.length ? 'Phones found' : 'No phones found yet' }),
+    h('div', { class: 'toolbar-row' },
+      h('div', { class: 'section-title', style: 'margin:0', text: devs.length ? 'Phones found' : 'No phones found yet' }),
+      h('span', { style: 'flex:1' }),
+      h('span', { class: 'muted', text: 'Ferro announces itself every 2 s and searches the network every 20 s' }),
+      h('button', { class: 'btn', text: S.scanning ? 'Searching…' : 'Search for phones now', disabled: !!S.scanning, onclick: async () => {
+        S.scanning = true; renderClip();
+        try { S.ls = await invoke('localsend_scan'); S.devices = S.ls.devices; } catch (e) { fail(e); }
+        S.scanning = false; renderClip();
+      } })),
     ...(devs.length ? devs.map((d) => h('label', { class: 'device' },
       h('input', { type: 'radio', name: 'dev', checked: d.fingerprint === S.sendTo, onchange: () => { S.sendTo = d.fingerprint; } }),
       icon('phone'),

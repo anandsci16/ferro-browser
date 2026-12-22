@@ -55,6 +55,7 @@
     "allow-data-location",
     "allow-hotspot",
     "allow-attach-to-page",
-    "allow-run-bookmarklet"
+    "allow-run-bookmarklet",
+    "allow-localsend-scan"
   ]
 }
