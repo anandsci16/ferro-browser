@@ -2,7 +2,7 @@
 const { invoke } = window.__TAURI__.core;
 const { listen } = window.__TAURI__.event;
 const $ = (s) => document.querySelector(s);
-let tabs = [], active = null, editing = false;
+let tabs = [], active = null, editing = false, marks = [], auto = false;
 
 const current = () => tabs.find((t) => t.id === active);
 const shown = (u) => (!u || u === 'about:blank' ? '' : u);
@@ -42,9 +42,55 @@ function render() {
   }));
   const t = current();
   if (!editing) $('#addr').value = t ? shown(t.url) : '';
+  const on = !!(t && marks.some((m) => m.url === t.url));
+  $('#star').classList.toggle('on', on);
+  $('#star').innerHTML = on ? '&#x2605;' : '&#x2606;';
+  $('#star').title = on ? 'Remove bookmark (Ctrl+D)' : 'Bookmark this page (Ctrl+D)';
   $('#reload').innerHTML = t && t.loading ? '&#x2715;' : '&#x21bb;';
   $('#reload').title = t && t.loading ? 'Stop' : 'Reload (F5)';
 }
+
+function favOf(url) {
+  try { const u = new URL(url); return /^https?:$/.test(u.protocol) ? u.origin + '/favicon.ico' : null; } catch (e) { return null; }
+}
+function renderMarks() {
+  const list = $('#list');
+  if (!marks.length) {
+    const h = document.createElement('span');
+    h.className = 'hint';
+    h.textContent = '☆ bookmarks the page here  ·  Closing keeps Anand running in the background — Ctrl+Alt+A brings it back';
+    list.replaceChildren(h);
+  } else {
+    list.replaceChildren(...marks.map((m, i) => {
+      const el = document.createElement('button');
+      el.className = 'mark';
+      el.title = m.title + '\n' + m.url + '\nRight-click: rename or delete';
+      const f = favOf(m.url);
+      let icon;
+      if (f) { icon = document.createElement('img'); icon.src = f; icon.onerror = () => { const d = document.createElement('span'); d.className = 'dot'; icon.replaceWith(d); }; }
+      else { icon = document.createElement('span'); icon.className = 'dot'; }
+      const t = document.createElement('span');
+      t.textContent = m.title || m.url;
+      el.append(icon, t);
+      el.onclick = (e) => invoke('open_bookmark', { url: m.url, newTab: e.ctrlKey || e.metaKey });
+      el.onauxclick = (e) => { if (e.button === 1) invoke('open_bookmark', { url: m.url, newTab: true }); };
+      el.oncontextmenu = (e) => {
+        e.preventDefault();
+        const name = prompt('Rename the bookmark (leave empty to delete it):', m.title || '');
+        if (name === null) return;
+        const next = marks.slice();
+        if (name.trim()) next[i] = { ...m, title: name.trim() }; else next.splice(i, 1);
+        invoke('save_bookmarks', { bookmarks: next });
+      };
+      return el;
+    }));
+  }
+  $('#auto').classList.toggle('on', auto);
+  $('#auto').title = auto ? 'Starts with Windows (hidden, Ctrl+Alt+A opens it) — click to turn off' : 'Start with Windows (hidden, Ctrl+Alt+A opens it) — click to turn on';
+}
+listen('bookmarks', (e) => { marks = e.payload; renderMarks(); render(); });
+$('#star').onclick = () => invoke('toggle_bookmark');
+$('#auto').onclick = () => invoke('set_autostart', { on: !auto }).then((v) => { auto = v; renderMarks(); });
 
 listen('tabs', (e) => { tabs = e.payload.tabs; active = e.payload.active; render(); });
 listen('focus-address', () => { const a = $('#addr'); a.focus(); a.select(); });
@@ -63,7 +109,10 @@ $('#home').oncontextmenu = (e) => {
 };
 
 const addr = $('#addr');
-addr.addEventListener('focus', () => { editing = true; setTimeout(() => addr.select(), 0); });
+// clicking into the address bar selects all of it (like other browsers)
+let justFocused = false;
+addr.addEventListener('focus', () => { editing = true; addr.select(); justFocused = true; });
+addr.addEventListener('mouseup', (e) => { if (justFocused) { e.preventDefault(); justFocused = false; } });
 addr.addEventListener('blur', () => { editing = false; render(); });
 addr.addEventListener('keydown', (e) => {
   if (e.key === 'Enter') {
@@ -85,6 +134,7 @@ document.addEventListener('keydown', (e) => {
   if (ctrl && k === 't') e.shiftKey ? invoke('reopen_tab') : invoke('new_tab', { url: null });
   else if (ctrl && k === 'w') invoke('close_tab', { id: null });
   else if (ctrl && k === 'l') { addr.focus(); addr.select(); }
+  else if (ctrl && k === 'd') invoke('toggle_bookmark');
   else if (ctrl && k === 'tab') invoke('cycle_tab', { step: e.shiftKey ? -1 : 1 });
   else if (k === 'f5' || (ctrl && k === 'r')) invoke('nav', { action: 'reload' });
   else if (e.altKey && k === 'arrowleft') invoke('nav', { action: 'back' });
@@ -94,6 +144,7 @@ document.addEventListener('keydown', (e) => {
 });
 
 invoke('get_tabs').then((s) => {
-  tabs = s.tabs; active = s.active; render();
+  tabs = s.tabs; active = s.active; marks = s.bookmarks || []; auto = !!s.autostart;
+  render(); renderMarks();
   $('#home').title = s.home ? 'Home: ' + s.home + ' — right-click: make this page the home page' : 'Home — right-click: make this page the home page';
 });

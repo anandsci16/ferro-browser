@@ -8,8 +8,10 @@ edition = "2021"
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
-# "unstable" = several webviews in one window (one per tab), "tray-icon" = keeps running in the tray
-tauri = { version = "2.8", features = ["unstable", "tray-icon"] }
+# "unstable" = several webviews in one window (one per tab)
+tauri = { version = "2.8", features = ["unstable"] }
+# Ctrl+Alt+A brings the browser back from the background, from any program
+tauri-plugin-global-shortcut = "2"
 # a second start just brings the running browser to the front
 tauri-plugin-single-instance = "2"
 serde = { version = "1", features = ["derive"] }

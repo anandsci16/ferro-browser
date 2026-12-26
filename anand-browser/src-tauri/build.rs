@@ -11,6 +11,10 @@ const COMMANDS: &[&str] = &[
     "nav",
     "set_home",
     "reopen_tab",
+    "toggle_bookmark",
+    "save_bookmarks",
+    "open_bookmark",
+    "set_autostart",
     // web pages (title, keyboard shortcuts, open link in a new tab)
     "page_title",
     "page_key",

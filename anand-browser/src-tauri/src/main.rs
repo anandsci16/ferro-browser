@@ -1,19 +1,18 @@
 //! Anand Browser — a simple, light web browser.
 //!
 //! * Tabs, address bar, back / forward / reload / home. No add-ons.
-//! * Closing the window does not quit: the browser keeps running in the background
-//!   (visible in Task Manager, icon in the tray). Click the tray icon or start it again to
-//!   bring it back instantly. Quit from the tray menu.
-//! * "Start with Windows" in the tray menu starts it hidden at sign-in, without loading any
-//!   page until you open it (listed in Task Manager → Startup apps).
+//! * ☆ bookmarks the page; the bookmarks bar opens them (right-click: rename / delete).
+//! * Closing the window does not quit: the browser keeps running in the background (Task
+//!   Manager → Background processes; end it there). No tray icon. Ctrl+Alt+A brings it back
+//!   from any program (and hides it again), so does starting it again.
+//! * "Start with Windows" (⏻ on the bookmarks bar) starts it hidden at sign-in, without
+//!   loading any page until you open it (listed in Task Manager → Startup apps).
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::sync::Mutex;
-use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
-use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::webview::{PageLoadEvent, WebviewBuilder};
 use tauri::{
     AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, Url, Webview, WebviewUrl, Window,
@@ -22,8 +21,8 @@ use tauri::{
 
 const MAIN: &str = "main";
 const UI: &str = "ui";
-/// tab strip (36) + address bar (42)
-const BAR: f64 = 78.0;
+/// tab strip (36) + address bar (42) + bookmarks bar (28)
+const BAR: f64 = 106.0;
 const SEARCH: &str = "https://www.google.com/search?q=";
 
 #[derive(Debug, Clone, Serialize)]
@@ -54,6 +53,14 @@ struct Session {
     home: String,
     /// intranet names you have visited (e.g. "vma"), so typing "vma" opens http://vma/
     hosts: Vec<String>,
+    bookmarks: Vec<Bookmark>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+struct Bookmark {
+    title: String,
+    url: String,
 }
 
 struct Browser {
@@ -374,7 +381,7 @@ fn focus_address(app: &AppHandle) {
     let _ = app.emit_to(UI, "focus-address", ());
 }
 
-// ------------------------------------------------------------------ window & tray
+// ------------------------------------------------------------------ window, hotkey, start with Windows
 
 fn create_bar(app: &AppHandle) -> Result<(), String> {
     if app.get_webview(UI).is_some() {
@@ -491,78 +498,75 @@ fn quit(app: &AppHandle) {
     app.exit(0);
 }
 
-fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
-    let open = MenuItem::with_id(app, "open", "Open Anand Browser", true, None::<&str>)?;
-    let new_tab = MenuItem::with_id(app, "new-tab", "New tab", true, None::<&str>)?;
-    let auto = CheckMenuItem::with_id(
-        app,
-        "autostart",
-        "Start with Windows",
-        true,
-        autostart::is_on(),
-        None::<&str>,
-    )?;
-    let quit_item = MenuItem::with_id(app, "quit", "Quit (stop running)", true, None::<&str>)?;
-    let sep1 = PredefinedMenuItem::separator(app)?;
-    let sep2 = PredefinedMenuItem::separator(app)?;
-    let menu = Menu::with_items(app, &[&open, &new_tab, &sep1, &auto, &sep2, &quit_item])?;
-    let auto_item = auto.clone();
-    let mut tray = TrayIconBuilder::with_id("anand")
-        .tooltip("Anand Browser — running in the background")
-        .menu(&menu)
-        .show_menu_on_left_click(false)
-        .on_menu_event(move |app, event| match event.id().as_ref() {
-            "open" => show_window(app),
-            "new-tab" => {
-                show_window(app);
-                let app = app.clone();
-                tauri::async_runtime::spawn(async move {
-                    let _ = create_tab(&app, None, true);
-                });
-            }
-            "autostart" => {
-                let want = !autostart::is_on();
-                let _ = autostart::set(want);
-                let _ = auto_item.set_checked(autostart::is_on());
-            }
-            "quit" => quit(app),
-            _ => {}
-        })
-        .on_tray_icon_event(|tray, event| {
-            if let TrayIconEvent::Click {
-                button: MouseButton::Left,
-                button_state: MouseButtonState::Up,
-                ..
-            } = event
-            {
-                show_window(tray.app_handle());
-            }
-        });
-    if let Some(icon) = app.default_window_icon() {
-        tray = tray.icon(icon.clone());
+/// Ctrl+Alt+A: show the browser (or hide it again when it is in front).
+fn toggle_window(app: &AppHandle) {
+    let Some(w) = app.get_window(MAIN) else {
+        return;
+    };
+    let visible = w.is_visible().unwrap_or(false);
+    let focused = w.is_focused().unwrap_or(false);
+    let minimized = w.is_minimized().unwrap_or(false);
+    if visible && focused && !minimized {
+        save_session(app);
+        let _ = w.hide();
+    } else {
+        show_window(app);
     }
-    tray.build(app)?;
-    Ok(())
+}
+
+fn setup_hotkey(app: &AppHandle) {
+    use tauri_plugin_global_shortcut::{
+        Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState,
+    };
+    let main = Shortcut::new(Some(Modifiers::CONTROL | Modifiers::ALT), Code::KeyA);
+    // if another program already owns Ctrl+Alt+A: Ctrl+Alt+Shift+A
+    let spare = Shortcut::new(
+        Some(Modifiers::CONTROL | Modifiers::ALT | Modifiers::SHIFT),
+        Code::KeyA,
+    );
+    let plugin = tauri_plugin_global_shortcut::Builder::new()
+        .with_handler(move |app, shortcut, event| {
+            if (shortcut == &main || shortcut == &spare) && event.state() == ShortcutState::Pressed
+            {
+                toggle_window(app);
+            }
+        })
+        .build();
+    if app.plugin(plugin).is_err() {
+        return;
+    }
+    let gs = app.global_shortcut();
+    if gs.register(main).is_err() {
+        let _ = gs.register(spare);
+    }
 }
 
 // ------------------------------------------------------------------ commands (browser bar)
 
 #[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 struct TabsPayload {
     tabs: Vec<Tab>,
     active: Option<u32>,
     home: String,
+    bookmarks: Vec<Bookmark>,
+    autostart: bool,
 }
 
 #[tauri::command]
 fn get_tabs(app: AppHandle) -> TabsPayload {
     let st = b(&app);
-    let home = st.session.lock().unwrap().home.clone();
+    let (home, bookmarks) = {
+        let s = st.session.lock().unwrap();
+        (s.home.clone(), s.bookmarks.clone())
+    };
     let i = st.inner.lock().unwrap();
     let payload = TabsPayload {
         tabs: i.tabs.clone(),
         active: i.active,
         home,
+        bookmarks,
+        autostart: autostart::is_on(),
     };
     payload
 }
@@ -670,6 +674,91 @@ async fn set_home(app: AppHandle, url: String) -> Result<(), String> {
     Ok(())
 }
 
+// ------------------------------------------------------------------ bookmarks
+
+fn emit_bookmarks(app: &AppHandle) {
+    let list = b(app).session.lock().unwrap().bookmarks.clone();
+    let _ = app.emit_to(UI, "bookmarks", list);
+}
+
+/// ☆ / Ctrl+D: bookmark the page you are on, or remove it if it is bookmarked.
+fn toggle_bookmark_now(app: &AppHandle) {
+    let tab = {
+        let st = b(app);
+        let i = st.inner.lock().unwrap();
+        i.active
+            .and_then(|a| i.tabs.iter().find(|t| t.id == a).cloned())
+    };
+    let Some(t) = tab else {
+        return;
+    };
+    if t.url.is_empty() || t.url == "about:blank" {
+        return;
+    }
+    {
+        let st = b(app);
+        let mut s = st.session.lock().unwrap();
+        if let Some(pos) = s.bookmarks.iter().position(|bm| bm.url == t.url) {
+            s.bookmarks.remove(pos);
+        } else {
+            let title = if t.title.trim().is_empty() {
+                Url::parse(&t.url)
+                    .ok()
+                    .and_then(|u| u.host_str().map(str::to_string))
+                    .unwrap_or_else(|| t.url.clone())
+            } else {
+                t.title.trim().chars().take(80).collect()
+            };
+            s.bookmarks.push(Bookmark { title, url: t.url });
+        }
+    }
+    save_session(app);
+    emit_bookmarks(app);
+}
+
+#[tauri::command]
+async fn toggle_bookmark(app: AppHandle) -> Result<(), String> {
+    toggle_bookmark_now(&app);
+    Ok(())
+}
+
+/// Rename / delete / reorder (the whole list comes back from the bar).
+#[tauri::command]
+async fn save_bookmarks(app: AppHandle, bookmarks: Vec<Bookmark>) -> Result<(), String> {
+    let clean: Vec<Bookmark> = bookmarks
+        .into_iter()
+        .filter(|bm| bm.url.starts_with("http://") || bm.url.starts_with("https://"))
+        .take(500)
+        .collect();
+    b(&app).session.lock().unwrap().bookmarks = clean;
+    save_session(&app);
+    emit_bookmarks(&app);
+    Ok(())
+}
+
+#[tauri::command]
+async fn open_bookmark(app: AppHandle, url: String, new_tab: bool) -> Result<(), String> {
+    if !(url.starts_with("http://") || url.starts_with("https://")) {
+        return Ok(());
+    }
+    match active_webview(&app) {
+        Some(wv) if !new_tab => {
+            wv.navigate(Url::parse(&url).map_err(|e| e.to_string())?)
+                .map_err(|e| e.to_string())?;
+            let _ = wv.set_focus();
+            Ok(())
+        }
+        _ => create_tab(&app, Some(url), !new_tab || active_webview(&app).is_none()).map(|_| ()),
+    }
+}
+
+/// ⏻ on the bookmarks bar: start hidden with Windows.
+#[tauri::command]
+async fn set_autostart(on: bool) -> Result<bool, String> {
+    autostart::set(on)?;
+    Ok(autostart::is_on())
+}
+
 #[tauri::command]
 async fn reopen_tab(app: AppHandle) -> Result<(), String> {
     let url = b(&app).inner.lock().unwrap().closed.pop();
@@ -733,6 +822,7 @@ async fn page_key(app: AppHandle, webview: Webview, action: String) -> Result<()
         }
         "reopen" => reopen_tab(app.clone()).await?,
         "address" => focus_address(&app),
+        "bookmark" => toggle_bookmark_now(&app),
         "next-tab" => cycle(&app, 1),
         "prev-tab" => cycle(&app, -1),
         a if a.starts_with("tab-") => {
@@ -780,6 +870,7 @@ const PAGE_JS: &str = r#"
       if (k === 't') a = e.shiftKey ? 'reopen' : 'new-tab';
       else if (k === 'w') a = 'close-tab';
       else if (k === 'l') a = 'address';
+      else if (k === 'd' && !e.shiftKey) a = 'bookmark';
       else if (k === 'tab') a = e.shiftKey ? 'prev-tab' : 'next-tab';
       else if (!e.shiftKey && k >= '1' && k <= '9') a = 'tab-' + k;
     } else if (e.altKey && !e.ctrlKey && k === 'd') a = 'address';
@@ -841,6 +932,10 @@ fn main() {
             nav,
             set_home,
             reopen_tab,
+            toggle_bookmark,
+            save_bookmarks,
+            open_bookmark,
+            set_autostart,
             page_title,
             page_key,
             page_open
@@ -881,7 +976,7 @@ fn main() {
                 WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => layout(&h),
                 _ => {}
             });
-            setup_tray(&handle)?;
+            setup_hotkey(&handle);
             if !background {
                 show_window(&handle);
             }

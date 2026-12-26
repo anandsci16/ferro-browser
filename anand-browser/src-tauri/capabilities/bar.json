@@ -2,7 +2,9 @@
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "browser-bar",
   "description": "The tab strip and address bar (our own bundled page).",
-  "webviews": ["ui"],
+  "webviews": [
+    "ui"
+  ],
   "permissions": [
     "core:default",
     "allow-get-tabs",
@@ -13,6 +15,10 @@
     "allow-navigate",
     "allow-nav",
     "allow-set-home",
-    "allow-reopen-tab"
+    "allow-reopen-tab",
+    "allow-toggle-bookmark",
+    "allow-save-bookmarks",
+    "allow-open-bookmark",
+    "allow-set-autostart"
   ]
 }
