@@ -9,6 +9,9 @@ on:
   workflow_dispatch:
   push:
     branches: [main, master]
+    paths-ignore:
+      - "anand-browser/**"
+      - ".github/workflows/build-anand.yml"
 
 jobs:
   build:

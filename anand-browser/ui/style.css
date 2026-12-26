@@ -1,0 +1,33 @@
+:root {
+  --bg: #e9edf3; --tab: #dde3ec; --tab-hover: #d2d9e4; --active: #ffffff; --text: #1d2330; --muted: #677085;
+  --line: #cfd6e1; --input: #f3f5f9; --accent: #2563eb;
+}
+@media (prefers-color-scheme: dark) {
+  :root { --bg: #1e2128; --tab: #262a33; --tab-hover: #2e333d; --active: #353a45; --text: #e7eaf0; --muted: #9aa3b5;
+    --line: #3a404c; --input: #2a2e37; --accent: #60a5fa; }
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; height: 78px; overflow: hidden; background: var(--bg); color: var(--text);
+  font: 13px "Segoe UI", system-ui, sans-serif; user-select: none; }
+#strip { height: 36px; display: flex; align-items: flex-end; padding: 0 6px; gap: 2px; }
+#tabs { display: flex; gap: 2px; min-width: 0; flex: 0 1 auto; overflow: hidden; height: 32px; }
+.tab { display: flex; align-items: center; gap: 7px; height: 32px; padding: 0 6px 0 10px; border-radius: 8px 8px 0 0;
+  background: var(--tab); flex: 0 1 220px; width: 220px; min-width: 70px; cursor: default; }
+.tab:hover { background: var(--tab-hover); }
+.tab.on { background: var(--active); }
+.tab img, .tab .dot { width: 16px; height: 16px; flex: none; }
+.tab .dot { border-radius: 50%; background: var(--line); }
+.tab .spin { width: 14px; height: 14px; flex: none; border: 2px solid var(--line); border-top-color: var(--accent); border-radius: 50%; animation: spin .8s linear infinite; }
+@keyframes spin { to { transform: rotate(360deg); } }
+.tab .t { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.tab .x { width: 20px; height: 20px; border: 0; background: none; border-radius: 5px; color: var(--muted); font-size: 15px; line-height: 1; padding: 0; flex: none; }
+.tab .x:hover { background: var(--tab-hover); color: var(--text); }
+#add { width: 30px; height: 28px; margin-bottom: 2px; border: 0; background: none; border-radius: 7px; font-size: 20px; color: var(--muted); flex: none; }
+#add:hover { background: var(--tab-hover); color: var(--text); }
+#bar { height: 42px; display: flex; align-items: center; gap: 2px; padding: 0 8px; background: var(--active); border-bottom: 1px solid var(--line); }
+#bar button { width: 32px; height: 30px; border: 0; background: none; border-radius: 7px; font-size: 17px; color: var(--text); flex: none; }
+#bar button:hover { background: var(--input); }
+#bar button:disabled { opacity: .35; }
+#addr { flex: 1; height: 30px; margin-left: 6px; padding: 0 12px; border: 1px solid transparent; border-radius: 15px;
+  background: var(--input); color: var(--text); font: inherit; font-size: 14px; outline: none; user-select: text; }
+#addr:focus { border-color: var(--accent); background: var(--active); }

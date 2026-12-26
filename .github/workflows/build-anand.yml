@@ -1,0 +1,43 @@
+# Builds Anand Browser (the simple, light browser) on GitHub's Windows machine.
+# When it finishes, download "Anand-Browser-Windows" from the run page. It contains:
+#   anand-browser.exe            portable: double-click to run, no install
+#   Anand Browser_..._setup.exe  installer (Start-menu entry, uninstaller)
+name: Build Anand Browser
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, master]
+    paths:
+      - "anand-browser/**"
+      - ".github/workflows/build-anand.yml"
+
+jobs:
+  build:
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: anand-browser
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: anand-browser/src-tauri -> target
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Build installer and portable exe
+        run: npx --yes @tauri-apps/cli@2 build --bundles nsis
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Anand-Browser-Windows
+          path: |
+            anand-browser/src-tauri/target/release/anand-browser.exe
+            anand-browser/src-tauri/target/release/bundle/nsis/*.exe
+          if-no-files-found: error

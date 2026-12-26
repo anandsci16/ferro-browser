@@ -1,0 +1,15 @@
+{
+  "$schema": "../gen/schemas/remote-schema.json",
+  "identifier": "web-pages",
+  "description": "Web pages in tabs may only report their title, forward Ctrl+T/W/L/Tab and open a link in a new tab.",
+  "webviews": ["tab-*"],
+  "local": false,
+  "remote": {
+    "urls": ["https://*", "http://*", "https://*:*", "http://*:*"]
+  },
+  "permissions": [
+    "allow-page-title",
+    "allow-page-key",
+    "allow-page-open"
+  ]
+}
