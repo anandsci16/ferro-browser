@@ -303,7 +303,8 @@ fn page_loaded(app: &AppHandle, wv: &Webview, url: &str, started: bool) {
         if let Ok(u) = Url::parse(&url) {
             if let Some(h) = u.host_str() {
                 if !h.contains('.') && !h.contains(':') && h != "localhost" {
-                    let mut s = b(app).session.lock().unwrap();
+                    let st = b(app);
+                    let mut s = st.session.lock().unwrap();
                     if !s.hosts.iter().any(|x| x.eq_ignore_ascii_case(h)) {
                         s.hosts.push(h.to_lowercase());
                     }
