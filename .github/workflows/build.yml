@@ -11,6 +11,11 @@ jobs:
         with: { distribution: temurin, java-version: '17' }
       - uses: gradle/actions/setup-gradle@v4
         with: { gradle-version: '8.9' }
+      - uses: actions/cache@v4
+        with: { path: ~/.android/debug.keystore, key: tv-signing-v1 }
+      - run: |
+          mkdir -p ~/.android
+          [ -f ~/.android/debug.keystore ] || keytool -genkeypair -keystore ~/.android/debug.keystore -storepass android -keypass android -alias androiddebugkey -dname "CN=Android Debug" -keyalg RSA -validity 10000
       - run: gradle assembleDebug
       - run: cp build/outputs/apk/debug/*.apk tvbrowser.apk
       - name: Publish download link

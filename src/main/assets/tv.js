@@ -2,8 +2,8 @@
 (function () {
   if (window.tvKey) return;
   var box = document.createElement('div');
-  box.style.cssText = 'position:fixed;display:none;border:5px solid #f90;border-radius:8px;pointer-events:none;z-index:2147483647;box-sizing:border-box';
-  var current = null, filled = null;
+  box.style.cssText = 'position:fixed;display:none;border:5px solid #f90;border-radius:8px;pointer-events:none;transition:all .1s;z-index:2147483647;box-sizing:border-box';
+  var current = null, filled = null, left = false; // left: viewer chose to leave full screen
 
   function visible(e) {
     var r = e.getBoundingClientRect(), s = getComputedStyle(e);
@@ -22,9 +22,14 @@
   function show(e) {
     current = e;
     if (!box.isConnected) document.documentElement.appendChild(box);
-    e.scrollIntoView({ block: 'center', inline: 'nearest' });
-    var r = e.getBoundingClientRect();
+    var q = e.getBoundingClientRect();
+    if (q.top < 0 || q.bottom > innerHeight) e.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'instant' });
     box.style.display = 'block';
+    place();
+  }
+  function place() { // keeps the outline on its item while pages and pop-ups move
+    if (!current || !current.isConnected || box.style.display === 'none') return;
+    var r = current.getBoundingClientRect();
     box.style.left = r.left + 'px'; box.style.top = r.top + 'px';
     box.style.width = r.width + 'px'; box.style.height = r.height + 'px';
   }
@@ -43,8 +48,11 @@
       var b = e.getBoundingClientRect(), dx = b.left + b.width / 2 - ax, dy = b.top + b.height / 2 - ay;
       var ahead = dir === 'left' ? -dx : dir === 'right' ? dx : dir === 'up' ? -dy : dy;
       if (ahead < 8) return;
-      var side = dir === 'left' || dir === 'right' ? Math.abs(dy) : Math.abs(dx);
-      var s = ahead + side * 3;
+      // gap between edges sideways, so a narrow box under a wide button is not skipped
+      var flat = dir === 'left' || dir === 'right';
+      var gap = flat ? Math.max(0, Math.max(a.top, b.top) - Math.min(a.bottom, b.bottom))
+                     : Math.max(0, Math.max(a.left, b.left) - Math.min(a.right, b.right));
+      var s = ahead + gap * 3 + Math.abs(flat ? dy : dx) * 0.1;
       if (s < score) { score = s; best = e; }
     });
     // Never leap more than most of a screen: scroll instead, so nothing is skipped.
@@ -53,8 +61,11 @@
   }
   function edge(dir) {
     if (dir !== 'up' && dir !== 'down') return;
-    if (dir === 'up' && scrollY <= 0) { current = null; box.style.display = 'none'; return 'top'; }
-    scrollBy(0, (dir === 'up' ? -0.6 : 0.6) * innerHeight); current = null; box.style.display = 'none';
+    var pane = null; // a pop-up with its own scrollbar scrolls before the page does
+    for (var e = document.elementFromPoint(innerWidth / 2, innerHeight / 2); e && e !== document.body && e !== document.documentElement; e = e.parentElement)
+      if (e.scrollHeight > e.clientHeight + 10 && /auto|scroll/.test(getComputedStyle(e).overflowY)) { pane = e; break; }
+    if (dir === 'up' && (pane ? pane.scrollTop : scrollY) <= 0) { current = null; box.style.display = 'none'; return 'top'; }
+    (pane || window).scrollBy({ top: (dir === 'up' ? -0.6 : 0.6) * innerHeight, behavior: 'instant' }); current = null; box.style.display = 'none';
   }
   function video() {
     return [].filter.call(document.querySelectorAll('video'), visible)
@@ -178,7 +189,7 @@
     if (k === 'view') return openGrid();
     if (filled && !filled.v.isConnected) unfill();
     var v = (filled && filled.v) || (document.fullscreenElement && video());
-    if (k === 'full') { if (filled) unfill(); else if (video()) fill(video()); else return false; return true; }
+    if (k === 'full') { left = !!filled; if (filled) unfill(); else if (video()) fill(video()); else return false; return true; }
     if (k === 'next') return step(1) || next();
     if (k === 'playpause') { v = v || video(); if (v) v.paused ? v.play() : v.pause(); return !!v; }
     if (k === 'rewind' || k === 'forward') { v = v || video(); if (v) v.currentTime += k === 'forward' ? 10 : -10; return !!v; }
@@ -187,13 +198,14 @@
       else if (k === 'ok') v.paused ? v.play() : v.pause();
       else if (k === 'down') step(1) || next();
       else if (k === 'up') step(-1);
-      else if (k === 'back') { if (filled) unfill(); if (playlist().length) history.back(); else if (document.fullscreenElement) document.exitFullscreen(); }
+      else if (k === 'back') { left = true; if (filled) unfill(); if (playlist().length) history.back(); else if (document.fullscreenElement) document.exitFullscreen(); }
       return true;
     }
     if (k === 'back') return false;
     if (k === 'ok') {
       var big = video();
       if (current && current.isConnected) {
+        if (current.matches('input[type=email],input[name*=mail]')) { current.focus(); return 'email'; }
         if (current.matches('textarea,input:not([type=checkbox]):not([type=radio]):not([type=button]):not([type=submit])')) { current.focus(); return 'type'; }
         else if (current.matches('select')) current.focus();
         else { try { if (current.querySelector('img')) sessionStorage.tvAutoplay = '1'; } catch (e) {} current.click(); }
@@ -212,16 +224,21 @@
     if (e.form && e.form.requestSubmit) e.form.requestSubmit();
   };
 
-  // Show the chosen video full screen; on list pages, show the tiles.
+  // Video pages: put the player full screen once any pop-up is gone. List pages: show the tiles.
+  function watchPage() {
+    return store('tvAutoplay') === '1' || !!document.querySelector('meta[property="og:type"][content^=video]') ||
+      /\/(video|watch|view_video)[^\/]*[\/.?]/i.test(location.pathname + location.search);
+  }
   function auto() {
     var tries = 0;
-    var t = setInterval(function () {
-      var wanted = store('tvAutoplay') === '1', v = video(), done = false;
-      if (wanted) { if (v && v.clientWidth > 200) { store('tvAutoplay', null); fill(v); done = true; } }
-      else if (!grid && !(v && v.clientWidth > innerWidth * 0.4)) done = openGrid();
-      else done = true;
-      if (done || ++tries > 16) { store('tvAutoplay', null); clearInterval(t); }
-    }, 500);
+    setInterval(function () {
+      place();
+      if (++tries % 5 || filled || grid) return;
+      var v = video();
+      if (watchPage() || (v && v.clientWidth > innerWidth * 0.4)) {
+        if (!left && v && v.clientWidth > 200 && !popupOpen()) { store('tvAutoplay', null); box.style.display = 'none'; fill(v); }
+      } else if (tries <= 80) { if (openGrid()) tries = 80; }
+    }, 100);
   }
   if (!document.querySelector('meta[name=viewport]') && document.head) {
     var m = document.createElement('meta'); m.name = 'viewport'; m.content = 'width=device-width,initial-scale=1'; document.head.appendChild(m);

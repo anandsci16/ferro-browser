@@ -286,18 +286,24 @@ public class MainActivity extends Activity {
         web.evaluateJavascript("window.tvKey?tvKey('" + name + "'):false", result -> {
             if ("back".equals(name) && !"true".equals(result)) { if (web.canGoBack()) web.goBack(); else finish(); }
             else if ("\"top\"".equals(result)) focusBar();
-            else if ("\"type\"".equals(result)) askText();
+            else if ("\"type\"".equals(result)) askText("");
+            else if ("\"email\"".equals(result)) askText("email");
             else if ("full".equals(name) && !"true".equals(result)) showBar(false);
         });
     }
 
     private void type(String text) { web.evaluateJavascript("window.tvType&&tvType(" + JSONObject.quote(text) + ")", null); }
 
-    private void askText() {
+    private void askText(String kind) {
         EditText box = new EditText(this);
         box.setSingleLine();
+        if (kind.equals("email")) box.setText(prefs.getString("email", "")); // typed once, then filled in
         new AlertDialog.Builder(this).setTitle("Type here").setView(box)
-            .setPositiveButton("OK", (d, w) -> type(box.getText().toString()))
+            .setPositiveButton("OK", (d, w) -> {
+                String text = box.getText().toString().trim();
+                if (kind.equals("email")) prefs.edit().putString("email", text).apply();
+                type(text);
+            })
             .setNegativeButton("Cancel", null).show();
     }
 
