@@ -1,0 +1,20 @@
+name: Build APK
+on: [push, workflow_dispatch]
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: '17' }
+      - uses: gradle/actions/setup-gradle@v4
+        with: { gradle-version: '8.9' }
+      - run: gradle assembleDebug
+      - run: cp build/outputs/apk/debug/*.apk tvbrowser.apk
+      - name: Publish download link
+        env: { GH_TOKEN: '${{ github.token }}' }
+        run: |
+          gh release delete firetv --yes --cleanup-tag || true
+          gh release create firetv tvbrowser.apk --target "$GITHUB_SHA" --latest=false --title "Fire TV Browser" --notes "Latest Fire TV build"
