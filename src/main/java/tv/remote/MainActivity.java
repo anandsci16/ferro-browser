@@ -14,7 +14,12 @@ import org.json.*;
 
 /** Full-screen TV browser with a D-pad mouse pointer, controlled through the cloud relay. */
 public class MainActivity extends Activity {
-    private static final String HOME = "https://duckduckgo.com";
+    private static final String HOME = "file:///android_asset/home.html";
+    private static final String SEARCH = "https://duckduckgo.com/?q=";
+    private static final String[] ADS = {"doubleclick.net", "googlesyndication.com", "googleadservices.com",
+        "google-analytics.com", "trafficjunky.net", "exoclick.com", "exosrv.com", "juicyads.com", "popads.net", "trafficstars.com"};
+    private LinearLayout bar;
+    private EditText address;
     private final Handler ui = new Handler(Looper.getMainLooper());
     private WebView web;
     private FrameLayout root;
@@ -37,18 +42,29 @@ public class MainActivity extends Activity {
         s.setMediaPlaybackRequiresUserGesture(false);
         s.setUseWideViewPort(true);
         s.setLoadWithOverviewMode(true);
-        s.setTextZoom(130); // readable from the sofa
+        s.setTextZoom(115); // readable from the sofa
         s.setSupportMultipleWindows(true); // with no onCreateWindow handler, pop-up ads stay closed
         web.setWebViewClient(new WebViewClient() {
-            @Override public void onPageFinished(WebView v, String url) { inject(); }
+            @Override public WebResourceResponse shouldInterceptRequest(WebView v, WebResourceRequest r) {
+                String host = r.getUrl().getHost();
+                if (host != null) for (String ad : ADS) if (host.equals(ad) || host.endsWith("." + ad))
+                    return new WebResourceResponse("text/plain", "utf-8", new ByteArrayInputStream(new byte[0]));
+                return null;
+            }
+            @Override public void onPageFinished(WebView v, String url) {
+                inject();
+                if (!address.hasFocus()) address.setText(url.startsWith("file:") ? "" : url);
+            }
             @Override public boolean shouldOverrideUrlLoading(WebView v, WebResourceRequest r) {
                 String p = r.getUrl().getScheme();
                 return !("http".equals(p) || "https".equals(p)); // ignore app links
             }
         });
         web.setWebChromeClient(new WebChromeClient() {
+            @Override public void onProgressChanged(WebView v, int done) { if (done >= 70) inject(); } // don't wait for ads
             @Override public void onShowCustomView(View v, CustomViewCallback cb) {
                 video = v; videoDone = cb;
+                web.requestFocus();
                 root.addView(v, new FrameLayout.LayoutParams(-1, -1));
                 cursor.bringToFront();
             }
@@ -57,7 +73,11 @@ public class MainActivity extends Activity {
                 video = null;
             }
         });
-        root.addView(web, new FrameLayout.LayoutParams(-1, -1));
+        LinearLayout column = new LinearLayout(this);
+        column.setOrientation(LinearLayout.VERTICAL);
+        column.addView(toolbar(), new LinearLayout.LayoutParams(-1, -2));
+        column.addView(web, new LinearLayout.LayoutParams(-1, 0, 1));
+        root.addView(column, new FrameLayout.LayoutParams(-1, -1));
         cursor = new View(this) {
             @Override protected void onDraw(Canvas c) {
                 Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
@@ -70,7 +90,7 @@ public class MainActivity extends Activity {
         cursor.setVisibility(View.GONE);
         place();
         web.loadUrl(HOME);
-        if (prefs.getString("server", "").isEmpty()) settings();
+        web.requestFocus();
     }
 
     @Override protected void onResume() { super.onResume(); web.onResume(); startPolling(); }
@@ -122,11 +142,7 @@ public class MainActivity extends Activity {
             case "play_pause": key("playpause"); break;
             case "next": key("next"); break;
             case "say": say(value); break;
-            case "type":
-                web.evaluateJavascript("(function(t){var e=document.activeElement;if(e&&'value' in e){"
-                    + "var d=Object.getOwnPropertyDescriptor(Object.getPrototypeOf(e),'value');d&&d.set?d.set.call(e,t):e.value=t;"
-                    + "e.dispatchEvent(new Event('input',{bubbles:true}))}})(" + JSONObject.quote(value) + ")", null);
-                break;
+            case "type": type(value); break;
         }
     }
 
@@ -134,10 +150,12 @@ public class MainActivity extends Activity {
         v = v.trim();
         if (v.startsWith("http://") || v.startsWith("https://")) return v;
         if (v.contains(".") && !v.contains(" ")) return "https://" + v;
-        return HOME + "/?q=" + Uri.encode(v);
+        return SEARCH + Uri.encode(v);
     }
 
     private void leaveVideo() { if (video != null && videoDone != null) videoDone.onCustomViewHidden(); }
+
+    private float webTop() { return video == null && bar.getVisibility() == View.VISIBLE ? bar.getHeight() : 0; }
 
     private void place() { cursor.setX(x - 18); cursor.setY(y - 18); }
 
@@ -159,6 +177,97 @@ public class MainActivity extends Activity {
         ui.postDelayed(hideAnswer, 20000);
     }
 
+    private int dp(int v) { return Math.round(v * getResources().getDisplayMetrics().density); }
+
+    private android.graphics.drawable.GradientDrawable shape(int fill, int edge) {
+        android.graphics.drawable.GradientDrawable g = new android.graphics.drawable.GradientDrawable();
+        g.setColor(fill); g.setStroke(dp(2), edge); g.setCornerRadius(dp(8));
+        return g;
+    }
+
+    private void style(View v) {
+        android.graphics.drawable.StateListDrawable states = new android.graphics.drawable.StateListDrawable();
+        states.addState(new int[] {android.R.attr.state_focused}, shape(0xFFFF9900, Color.WHITE));
+        states.addState(new int[] {}, shape(0xFF0B57E0, 0xFF4C8DFF));
+        v.setBackground(states);
+        v.setFocusable(true);
+        v.setPadding(dp(14), dp(6), dp(14), dp(6));
+    }
+
+    private void button(String label, Runnable action) {
+        Button b = new Button(this);
+        b.setText(label);
+        b.setAllCaps(false);
+        b.setTextColor(Color.WHITE);
+        b.setMinWidth(0); b.setMinimumWidth(0);
+        style(b);
+        b.setOnClickListener(v -> action.run());
+        LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(-2, dp(42));
+        p.setMargins(dp(3), 0, dp(3), 0);
+        bar.addView(b, p);
+    }
+
+    private View toolbar() {
+        bar = new LinearLayout(this);
+        bar.setBackgroundColor(0xFF0838A0);
+        bar.setPadding(dp(4), dp(5), dp(4), dp(5));
+        button("\u2190", () -> { if (web.canGoBack()) web.goBack(); });
+        button("Home", () -> web.loadUrl(HOME));
+        address = new EditText(this);
+        address.setHint("Website or search");
+        address.setSingleLine();
+        address.setTextColor(Color.WHITE);
+        address.setHintTextColor(0xFFBFD6FF);
+        address.setSelectAllOnFocus(true);
+        address.setShowSoftInputOnFocus(false);
+        address.setImeOptions(android.view.inputmethod.EditorInfo.IME_ACTION_GO);
+        style(address);
+        address.setOnClickListener(v -> ((android.view.inputmethod.InputMethodManager)
+            getSystemService(INPUT_METHOD_SERVICE)).showSoftInput(address, 0));
+        address.setOnEditorActionListener((v, id, ev) -> { go(); return true; });
+        bar.addView(address, new LinearLayout.LayoutParams(0, dp(42), 1));
+        button("Go", this::go);
+        button("\u21bb", () -> web.reload());
+        button("Cursor", () -> { setPointer(!pointer); web.requestFocus(); });
+        button("\u26f6", () -> { web.requestFocus(); key("full"); });
+        button("\u2630", this::menu);
+        return bar;
+    }
+
+    private void go() {
+        String text = address.getText().toString().trim();
+        if (text.isEmpty()) return;
+        ((android.view.inputmethod.InputMethodManager) getSystemService(INPUT_METHOD_SERVICE))
+            .hideSoftInputFromWindow(address.getWindowToken(), 0);
+        web.requestFocus();
+        web.loadUrl(toUrl(text));
+    }
+
+    private void menu() {
+        new AlertDialog.Builder(this).setItems(new String[] {"TV view / site view", "Next video", "Bigger text", "Smaller text", "Hide top bar", "Cloud connection"}, (d, i) -> {
+            WebSettings s = web.getSettings();
+            if (i == 0) { web.requestFocus(); key("view"); }
+            else if (--i == 0) key("next");
+            else if (i == 1) s.setTextZoom(Math.min(300, s.getTextZoom() + 15));
+            else if (i == 2) s.setTextZoom(Math.max(50, s.getTextZoom() - 15));
+            else if (i == 3) showBar(false);
+            else settings();
+        }).show();
+    }
+
+    private void showBar(boolean show) {
+        bar.setVisibility(show ? View.VISIBLE : View.GONE);
+        if (!show) web.requestFocus();
+    }
+
+    private void focusBar() { showBar(true); address.requestFocus(); }
+
+    private void setPointer(boolean on) {
+        pointer = on;
+        cursor.setVisibility(on ? View.VISIBLE : View.GONE);
+        if (on) { x = root.getWidth() / 2f; y = root.getHeight() / 2f; place(); }
+    }
+
     private String tvJs;
     private void inject() {
         if (tvJs == null) {
@@ -173,9 +282,22 @@ public class MainActivity extends Activity {
     }
 
     private void key(String name) {
-        web.evaluateJavascript("window.tvKey?tvKey('" + name + "'):false", handled -> {
-            if ("back".equals(name) && !"true".equals(handled)) { if (web.canGoBack()) web.goBack(); else finish(); }
+        web.evaluateJavascript("window.tvKey?tvKey('" + name + "'):false", result -> {
+            if ("back".equals(name) && !"true".equals(result)) { if (web.canGoBack()) web.goBack(); else finish(); }
+            else if ("\"top\"".equals(result)) focusBar();
+            else if ("\"type\"".equals(result)) askText();
+            else if ("full".equals(name) && !"true".equals(result)) showBar(false);
         });
+    }
+
+    private void type(String text) { web.evaluateJavascript("window.tvType&&tvType(" + JSONObject.quote(text) + ")", null); }
+
+    private void askText() {
+        EditText box = new EditText(this);
+        box.setSingleLine();
+        new AlertDialog.Builder(this).setTitle("Type here").setView(box)
+            .setPositiveButton("OK", (d, w) -> type(box.getText().toString()))
+            .setNegativeButton("Cancel", null).show();
     }
 
     private static String keyName(int k) {
@@ -194,33 +316,40 @@ public class MainActivity extends Activity {
         }
     }
 
-    private boolean menuHeld;
     @Override public boolean dispatchKeyEvent(KeyEvent e) {
         int k = e.getKeyCode();
         boolean down = e.getAction() == KeyEvent.ACTION_DOWN;
         float step = 25 + Math.min(e.getRepeatCount(), 10) * 6;
-        if (k == KeyEvent.KEYCODE_MENU) { // press: switch mode. Hold: connection settings.
-            if (down && e.getRepeatCount() == 0) menuHeld = false;
-            if (down && e.getRepeatCount() > 0 && !menuHeld) { menuHeld = true; settings(); }
-            if (!down && !menuHeld) {
-                pointer = !pointer;
-                cursor.setVisibility(pointer ? View.VISIBLE : View.GONE);
-                Toast.makeText(this, pointer ? "Pointer mode" : "TV mode", Toast.LENGTH_SHORT).show();
+        if (k == KeyEvent.KEYCODE_MENU) { // show or hide the top bar
+            if (!down) {
+                if (video != null) leaveVideo();
+                else if (bar.hasFocus()) showBar(false);
+                else focusBar();
             }
             return true;
         }
-        if (!pointer && video == null) {
+        if (bar.hasFocus()) {
+            if (k == KeyEvent.KEYCODE_DPAD_DOWN || k == KeyEvent.KEYCODE_BACK) {
+                if (k == KeyEvent.KEYCODE_BACK ? !down : down) web.requestFocus();
+                return true;
+            }
+            return super.dispatchKeyEvent(e);
+        }
+        if (video != null && k == KeyEvent.KEYCODE_BACK) { if (!down) leaveVideo(); return true; }
+        if (!pointer) {
             String name = keyName(k);
             if (name == null) return super.dispatchKeyEvent(e);
-            boolean act = k == KeyEvent.KEYCODE_BACK ? !down : down;
-            if (act) key(name);
+            if (k == KeyEvent.KEYCODE_BACK ? !down : down) key(name);
             return true;
         }
         switch (k) {
             case KeyEvent.KEYCODE_DPAD_LEFT: if (down) x = Math.max(0, x - step); break;
             case KeyEvent.KEYCODE_DPAD_RIGHT: if (down) x = Math.min(root.getWidth() - 1, x + step); break;
             case KeyEvent.KEYCODE_DPAD_UP:
-                if (down) { if (y - step < 0) web.scrollBy(0, -Math.min(120, web.getScrollY())); y = Math.max(0, y - step); }
+                if (down) {
+                    if (y - step < webTop()) { if (web.getScrollY() > 0) web.scrollBy(0, -Math.min(120, web.getScrollY())); else if (video == null) focusBar(); }
+                    y = Math.max(webTop(), y - step);
+                }
                 break;
             case KeyEvent.KEYCODE_DPAD_DOWN:
                 if (down) { if (y + step > root.getHeight()) web.scrollBy(0, 120); y = Math.min(root.getHeight() - 1, y + step); }
@@ -228,7 +357,7 @@ public class MainActivity extends Activity {
             case KeyEvent.KEYCODE_DPAD_CENTER:
             case KeyEvent.KEYCODE_ENTER: tap(e.getAction()); return true;
             case KeyEvent.KEYCODE_BACK:
-                if (!down) { if (video != null) leaveVideo(); else if (web.canGoBack()) web.goBack(); else finish(); }
+                if (!down) setPointer(false); // Back turns the cursor off
                 return true;
             case KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE: if (!down) run("play_pause", ""); return true;
             default: return super.dispatchKeyEvent(e);
@@ -243,7 +372,7 @@ public class MainActivity extends Activity {
         if (action == KeyEvent.ACTION_DOWN && pressed != 0) return;
         if (action == KeyEvent.ACTION_DOWN) pressed = now;
         MotionEvent m = MotionEvent.obtain(pressed == 0 ? now : pressed, now,
-            action == KeyEvent.ACTION_DOWN ? MotionEvent.ACTION_DOWN : MotionEvent.ACTION_UP, x, y, 0);
+            action == KeyEvent.ACTION_DOWN ? MotionEvent.ACTION_DOWN : MotionEvent.ACTION_UP, x, y - (video != null ? 0 : webTop()), 0);
         m.setSource(InputDevice.SOURCE_TOUCHSCREEN);
         (video != null ? video : web).dispatchTouchEvent(m);
         m.recycle();

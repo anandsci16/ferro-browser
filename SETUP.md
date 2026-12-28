@@ -15,11 +15,12 @@ Your phone remote is now at `https://tv.<yourname>.workers.dev`
 
 ## 2. Build the TV app (GitHub, free)
 1. Create a new **public** repository. Never put your password in it.
-2. Add file > Create new file, six times, typing these full paths and pasting each file's contents:
+2. Add file > Create new file, seven times, typing these full paths and pasting each file's contents:
    - `settings.gradle`
    - `build.gradle`
    - `src/main/AndroidManifest.xml`
    - `src/main/assets/tv.js`
+   - `src/main/assets/home.html`
    - `src/main/java/tv/remote/MainActivity.java`
    - `.github/workflows/build.yml`  (add this one last; it starts the build)
 3. Actions tab: wait for the green tick. Your download link is
@@ -30,7 +31,7 @@ Your phone remote is now at `https://tv.<yourname>.workers.dev`
 2. Settings > My Fire TV > Developer options > allow Downloader to install unknown apps.
    (No Developer options? Open About and press OK on the device name seven times.)
 3. In Downloader, enter the download link above and install.
-4. Open TV Browser, enter your Worker address and password. The Fire TV phone app can type for you.
+4. Open TV Browser, choose the menu in the top bar, then Cloud connection, and enter your Worker address and password. The Fire TV phone app can type for you.
 
 Rebuilt versions are signed with a new key each time: uninstall the old app before installing an update.
 
@@ -46,7 +47,7 @@ Treat that URL like a password. Then, with TV Browser open on the TV, say: "Open
 For Downloader, you can turn your APK link into a short number code at go.aftvnews.com.
 
 ## Using the Fire remote
-**TV mode** (default): arrows jump between videos and buttons, OK opens. A chosen video fills the screen.
-While it plays: OK pauses, left/right skip 10 seconds, down plays the next video, up leaves full screen.
-**Pointer mode**: press Menu to switch, for anything TV mode cannot reach (age checks, cookie boxes, embedded players).
-Hold Menu to change the connection.
+The top bar has Back, Home, the address box, Go, reload, Cursor, full screen and a menu. Menu shows or hides it; you can also press up at the top of a page.
+On a video site the videos appear as big tiles. Arrows move, OK plays full screen. While playing: OK pauses, left/right skip 10 seconds, down is the next video, up the previous one, Back returns to the tiles.
+If the tiles hide something you need, choose TV view / site view in the menu.
+The mouse pointer is off unless you choose **Cursor**. Cloud connection is in the menu at the right of the bar.

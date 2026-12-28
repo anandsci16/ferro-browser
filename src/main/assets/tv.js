@@ -7,10 +7,17 @@
 
   function visible(e) {
     var r = e.getBoundingClientRect(), s = getComputedStyle(e);
-    return r.width > 20 && r.height > 14 && s.visibility !== 'hidden' && s.display !== 'none';
+    return r.width > 20 && r.height > 14 && s.visibility !== 'hidden' && s.display !== 'none' && s.opacity !== '0';
+  }
+  function reachable(e) {
+    var r = e.getBoundingClientRect(), x = r.left + r.width / 2, y = r.top + r.height / 2;
+    if (x < 0 || x > innerWidth) return false;
+    if (y < 0 || y > innerHeight) return true;
+    var t = document.elementFromPoint(x, y);
+    return !t || t === e || e.contains(t) || t.contains(e) || t === box;
   }
   function items() {
-    return [].filter.call(document.querySelectorAll('a[href],button,input,select,textarea,[role=button],[onclick]'), visible);
+    return [].filter.call(document.querySelectorAll('a[href],button,input,select,textarea,summary,[role=button],[onclick]'), function (e) { return visible(e) && reachable(e); });
   }
   function show(e) {
     current = e;
@@ -26,7 +33,7 @@
     if (!current || !current.isConnected) {
       var first = list.filter(function (e) { var r = e.getBoundingClientRect(); return r.bottom > 0 && r.top < innerHeight; });
       var tile = first.filter(function (e) { return e.querySelector('img'); })[0] || first[0];
-      if (tile) show(tile);
+      if (tile) show(tile); else return edge(dir);
       return;
     }
     var a = current.getBoundingClientRect(), best = null, score = 1e9;
@@ -40,8 +47,14 @@
       var s = ahead + side * 3;
       if (s < score) { score = s; best = e; }
     });
-    if (best) show(best);
-    else if (dir === 'up' || dir === 'down') { scrollBy(0, dir === 'up' ? -400 : 400); current = null; box.style.display = 'none'; }
+    // Never leap more than most of a screen: scroll instead, so nothing is skipped.
+    var b = best && best.getBoundingClientRect();
+    if (b && b.top < innerHeight * 1.6 && b.bottom > -innerHeight * 0.6) show(best); else return edge(dir);
+  }
+  function edge(dir) {
+    if (dir !== 'up' && dir !== 'down') return;
+    if (dir === 'up' && scrollY <= 0) { current = null; box.style.display = 'none'; return 'top'; }
+    scrollBy(0, (dir === 'up' ? -0.6 : 0.6) * innerHeight); current = null; box.style.display = 'none';
   }
   function video() {
     return [].filter.call(document.querySelectorAll('video'), visible)
@@ -71,42 +84,147 @@
     return true;
   }
 
+  // ---- Netflix-style view: the site's videos as big tiles ----
+  var grid = null, tiles = [], picked = 0, COLS = 4;
+  function store(k, v) { try { if (v === undefined) return sessionStorage[k]; if (v === null) delete sessionStorage[k]; else sessionStorage[k] = v; } catch (e) {} }
+  function playlist() { try { return JSON.parse(store('tvList') || '[]'); } catch (e) { return []; } }
+
+  function collect() {
+    var seen = {}, out = [], here = location.href.split('#')[0];
+    [].forEach.call(document.querySelectorAll('a[href]'), function (a) {
+      var img = a.querySelector('img');
+      if (!img || a.host !== location.host) return;
+      var url = a.href.split('#')[0], d = img.dataset;
+      var src = d.src || d.thumb_url || d.thumbUrl || d.mediumthumb || d.original || img.currentSrc || img.src;
+      var r = img.getBoundingClientRect();
+      if (url === here || seen[url] || !src || src.indexOf('data:') === 0 || r.width < 100 || r.height < 60) return;
+      var title = (img.alt || a.title || a.textContent || '').trim();
+      if (!title) { var t = a.parentElement && a.parentElement.parentElement && a.parentElement.parentElement.querySelector('a[title]'); title = t ? t.title : ''; }
+      seen[url] = 1;
+      out.push({ url: url, img: new URL(src, location.href).href, title: title.slice(0, 90) });
+    });
+    return out;
+  }
+  function popupOpen() { // age check or cookie box: leave the site's own page showing
+    for (var e = document.elementFromPoint(innerWidth / 2, innerHeight / 2); e && e !== document.body && e !== document.documentElement; e = e.parentElement) {
+      var r = e.getBoundingClientRect();
+      if (getComputedStyle(e).position === 'fixed' && r.width > innerWidth * 0.3 && r.height > innerHeight * 0.25) return true;
+    }
+    return false;
+  }
+  function el(tag, css, text) { var e = document.createElement(tag); e.style.cssText = css; if (text) e.textContent = text; return e; }
+  function openGrid() {
+    var list = collect();
+    if (list.length < 6 || popupOpen()) return false;
+    var more = document.querySelector('a[rel=next],link[rel=next],.page_next a,a.next-page,a.next');
+    if (more && more.href) list.push({ url: more.href, img: '', title: 'More videos \u25B6', more: true });
+    grid = el('div', 'position:fixed;left:0;top:0;width:100vw;height:100vh;overflow:hidden auto;background:#141414;z-index:2147483640;padding:1.5vw;box-sizing:border-box;scroll-behavior:smooth');
+    var wrap = el('div', 'display:grid;grid-template-columns:repeat(' + COLS + ',1fr);gap:1.4vw;padding-bottom:20vh');
+    tiles = list.map(function (item) {
+      var t = el('div', 'border:0.4vw solid transparent;border-radius:0.8vw;background:#222;overflow:hidden;cursor:pointer;transition:transform .12s');
+      if (item.img) {
+        var i = el('img', 'display:block;width:100%;aspect-ratio:16/9;object-fit:cover');
+        i.loading = 'lazy'; i.src = item.img; t.appendChild(i);
+      }
+      t.appendChild(el('div', 'color:#fff;font:1.5vw/1.3 sans-serif;text-align:left;padding:0.6vw;height:' + (item.img ? '2.6em' : '10vw') + ';overflow:hidden', item.title));
+      t.item = item;
+      t.onclick = function () { play(tiles.indexOf(t)); };
+      wrap.appendChild(t);
+      return t;
+    });
+    grid.appendChild(wrap);
+    document.documentElement.appendChild(grid);
+    box.style.display = 'none';
+    [].forEach.call(document.querySelectorAll('video,audio'), function (v) { v.pause(); });
+    pick(store('tvPage') === location.href ? +store('tvIndex') || 0 : 0);
+    return true;
+  }
+  function closeGrid() { grid.remove(); grid = null; tiles = []; }
+  function pick(i) {
+    if (tiles[picked]) tiles[picked].style.cssText += ';border-color:transparent;transform:none';
+    picked = Math.max(0, Math.min(tiles.length - 1, i));
+    var t = tiles[picked];
+    t.style.cssText += ';border-color:#fff;transform:scale(1.06)';
+    t.scrollIntoView({ block: 'center' });
+  }
+  function play(i) {
+    var item = tiles[i].item;
+    if (item.more) { location.href = item.url; return; }
+    store('tvList', JSON.stringify(tiles.filter(function (t) { return !t.item.more; }).map(function (t) { return t.item.url; })));
+    store('tvIndex', i); store('tvPage', location.href); store('tvAutoplay', '1');
+    location.href = item.url;
+  }
+  function step(by) { // next or previous video from the tiles
+    var list = playlist(), i = list.indexOf(location.href.split('#')[0]);
+    if (i < 0) i = +store('tvIndex') || 0;
+    if (!list[i + by]) return false;
+    store('tvIndex', i + by); store('tvAutoplay', '1');
+    location.replace(list[i + by]); // Back still returns to the tiles
+    return true;
+  }
+  function gridKey(k) {
+    if (k === 'left') pick(picked - 1);
+    else if (k === 'right') pick(picked + 1);
+    else if (k === 'down') pick(picked + COLS);
+    else if (k === 'up') { if (picked < COLS) return 'top'; pick(picked - COLS); }
+    else if (k === 'ok' || k === 'playpause' || k === 'next') play(picked);
+    else if (k === 'view' || k === 'full') closeGrid();
+    else if (k === 'back') return false;
+    return true;
+  }
+
   window.tvKey = function (k) {
+    if (grid) return gridKey(k);
+    if (k === 'view') return openGrid();
     if (filled && !filled.v.isConnected) unfill();
-    var v = filled && filled.v;
-    if (k === 'next') return next();
+    var v = (filled && filled.v) || (document.fullscreenElement && video());
+    if (k === 'full') { if (filled) unfill(); else if (video()) fill(video()); else return false; return true; }
+    if (k === 'next') return step(1) || next();
     if (k === 'playpause') { v = v || video(); if (v) v.paused ? v.play() : v.pause(); return !!v; }
     if (k === 'rewind' || k === 'forward') { v = v || video(); if (v) v.currentTime += k === 'forward' ? 10 : -10; return !!v; }
     if (v) {
       if (k === 'left' || k === 'right') v.currentTime += k === 'right' ? 10 : -10;
       else if (k === 'ok') v.paused ? v.play() : v.pause();
-      else if (k === 'down') next();
-      else if (k === 'up' || k === 'back') unfill();
+      else if (k === 'down') step(1) || next();
+      else if (k === 'up') step(-1);
+      else if (k === 'back') { if (filled) unfill(); if (playlist().length) history.back(); else if (document.fullscreenElement) document.exitFullscreen(); }
       return true;
     }
     if (k === 'back') return false;
     if (k === 'ok') {
       var big = video();
       if (current && current.isConnected) {
-        if (current.matches('input,textarea,select')) current.focus();
+        if (current.matches('textarea,input:not([type=checkbox]):not([type=radio]):not([type=button]):not([type=submit])')) { current.focus(); return 'type'; }
+        else if (current.matches('select')) current.focus();
         else { try { if (current.querySelector('img')) sessionStorage.tvAutoplay = '1'; } catch (e) {} current.click(); }
       } else if (big) fill(big);
       return true;
     }
-    move(k);
-    return true;
+    return move(k) || true;
   };
 
-  // After choosing a tile, make the new page's video fill the screen.
+  window.tvType = function (text) {
+    var e = document.activeElement;
+    if (!e || !('value' in e)) return;
+    var d = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(e), 'value');
+    d && d.set ? d.set.call(e, text) : (e.value = text);
+    e.dispatchEvent(new Event('input', { bubbles: true }));
+    if (e.form && e.form.requestSubmit) e.form.requestSubmit();
+  };
+
+  // Show the chosen video full screen; on list pages, show the tiles.
   function auto() {
     var tries = 0;
     var t = setInterval(function () {
-      var wanted = false;
-      try { wanted = sessionStorage.tvAutoplay === '1'; } catch (e) {}
-      var v = video();
-      if (wanted && v && v.clientWidth > 300) { try { delete sessionStorage.tvAutoplay; } catch (e) {} fill(v); }
-      if (!wanted || v || ++tries > 20) clearInterval(t);
+      var wanted = store('tvAutoplay') === '1', v = video(), done = false;
+      if (wanted) { if (v && v.clientWidth > 200) { store('tvAutoplay', null); fill(v); done = true; } }
+      else if (!grid && !(v && v.clientWidth > innerWidth * 0.4)) done = openGrid();
+      else done = true;
+      if (done || ++tries > 16) { store('tvAutoplay', null); clearInterval(t); }
     }, 500);
   }
-  auto();
+  if (!document.querySelector('meta[name=viewport]') && document.head) {
+    var m = document.createElement('meta'); m.name = 'viewport'; m.content = 'width=device-width,initial-scale=1'; document.head.appendChild(m);
+  }
+  if (location.protocol !== 'file:') auto();
 })();
