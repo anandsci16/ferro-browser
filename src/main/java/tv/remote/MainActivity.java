@@ -38,7 +38,7 @@ public class MainActivity extends Activity {
         web = new WebView(this);
         WebSettings s = web.getSettings();
         s.setJavaScriptEnabled(true);
-        CookieManager.getInstance().setAcceptThirdPartyCookies(web, true); // keeps sign-ins such as age checks
+        android.webkit.CookieManager.getInstance().setAcceptThirdPartyCookies(web, true); // keeps sign-ins such as age checks
         s.setDomStorageEnabled(true);
         s.setMediaPlaybackRequiresUserGesture(false);
         s.setUseWideViewPort(true);
@@ -95,7 +95,7 @@ public class MainActivity extends Activity {
     }
 
     @Override protected void onResume() { super.onResume(); web.onResume(); startPolling(); }
-    @Override protected void onPause() { super.onPause(); web.onPause(); CookieManager.getInstance().flush(); poller = null; }
+    @Override protected void onPause() { super.onPause(); web.onPause(); android.webkit.CookieManager.getInstance().flush(); poller = null; }
 
     private void startPolling() {
         Thread t = new Thread(() -> {
